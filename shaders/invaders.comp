@@ -1,0 +1,38 @@
+#version 450
+
+struct Invader {
+    vec2 position;
+    vec2 velocity;
+    uint alive;
+    uint padding;
+};
+
+layout(std430, binding = 0) buffer InvaderBuffer {
+    Invader invaders[];
+};
+
+layout(push_constant) uniform SceneData {
+    float deltaTime;
+    float screenWidth;
+    uint invaderCount;
+} scene;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= scene.invaderCount) {
+        return;
+    }
+
+    if (invaders[id].alive == 0u) {
+        return;
+    }
+
+    invaders[id].position.x += invaders[id].velocity.x * scene.deltaTime;
+
+    if (invaders[id].position.x > scene.screenWidth || invaders[id].position.x < 0.0) {
+        invaders[id].velocity.x = -invaders[id].velocity.x;
+        invaders[id].position.y -= 0.05;
+    }
+}

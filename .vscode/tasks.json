@@ -1,0 +1,42 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "cmake-configure",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "default"
+      ],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "cmake-build",
+      "type": "shell",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "debug"
+      ],
+      "group": "build",
+      "dependsOn": "cmake-configure",
+      "problemMatcher": [
+        "$msCompile"
+      ]
+    },
+    {
+      "label": "run-demo",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "-lc",
+        "set -e; candidates=(\"${workspaceFolder}/build/debug/space_invaders_demo\" \"${workspaceFolder}/build/debug/Debug/space_invaders_demo\"); for exe in \"${candidates[@]}\"; do if [ -x \"$exe\" ]; then cd \"$(dirname \"$exe\")\"; exec \"$exe\"; fi; done; echo 'Executable not found under build/debug. Run the build and inspect the generator output.' >&2; exit 1"
+      ],
+      "dependsOn": "cmake-build",
+      "problemMatcher": []
+    }
+  ]
+}
