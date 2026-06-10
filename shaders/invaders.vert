@@ -37,6 +37,7 @@ layout(push_constant) uniform RenderData {
 } renderData;
 
 layout(location = 0) out vec2 fragmentUv;
+layout(location = 1) out float damageFlash;
 
 const uint ENTITY_INVADER = 0u;
 const uint ENTITY_BULLET = 1u;
@@ -81,6 +82,7 @@ void main() {
     if (entityIndex >= renderData.entityCount) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         fragmentUv = vec2(0.0);
+        damageFlash = 0.0;
         return;
     }
 
@@ -88,8 +90,11 @@ void main() {
     if (entity.isActive == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         fragmentUv = vec2(0.0);
+        damageFlash = 0.0;
         return;
     }
+
+    damageFlash = renderData.entityKind == ENTITY_PLAYER ? clamp(playerState.hitTimer, 0.0, 1.0) : 0.0;
 
     worldPosition = entity.position + quadPositions[vertexIndex] * entity.size;
     gl_Position = vec4(

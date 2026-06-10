@@ -19,10 +19,20 @@
 #define PROJECT_FRAGMENT_SHADER_PATH "shaders/invaders.frag.spv"
 #endif
 
-#define WINDOW_WIDTH 1280
-#define WINDOW_HEIGHT 720
+#define WINDOW_WIDTH 1600
+#define WINDOW_HEIGHT 900
 #define WORLD_WIDTH 1.8f
-#define WORLD_HEIGHT 1.0f
+#define WORLD_HEIGHT 1.35f
+#define PLAYER_HIT_POINTS 5u
+#define PLAYER_START_Y 0.14f
+#define PLAYER_DAMAGE_FLASH_SECONDS 1.0f
+#define DAMAGE_TITLE_FLASH_SECONDS 0.65f
+#define INITIAL_ENEMY_SHOT_COOLDOWN 0.95f
+#define INVADER_START_X 0.24f
+#define INVADER_START_Y 1.12f
+#define INVADER_COLUMN_SPACING 0.11f
+#define INVADER_ROW_SPACING 0.11f
+#define INVADER_DROP_DISTANCE_FACTOR 0.90f
 #define INVADER_ROWS 5u
 #define INVADER_COLUMNS 12u
 #define INVADER_COUNT (INVADER_ROWS * INVADER_COLUMNS)
@@ -69,11 +79,12 @@ typedef struct PlayerState {
 typedef struct GameState {
     uint32_t score;
     uint32_t lives;
+    uint32_t maxLives;
     uint32_t gameOver;
     uint32_t frameCounter;
     float enemyShotCooldown;
     float gameOverTimer;
-    float padding[2];
+    float damageFlashTimer;
 } GameState;
 
 typedef struct ComputePushConstants {
@@ -937,8 +948,8 @@ static void initialize_game_state(Entity *invaders, Entity *bullets, PlayerState
     for (row = 0; row < INVADER_ROWS; ++row) {
         for (column = 0; column < INVADER_COLUMNS; ++column) {
             uint32_t index = row * INVADER_COLUMNS + column;
-            invaders[index].position[0] = 0.22f + 0.11f * (float)column;
-            invaders[index].position[1] = 0.82f - 0.10f * (float)row;
+            invaders[index].position[0] = INVADER_START_X + INVADER_COLUMN_SPACING * (float)column;
+            invaders[index].position[1] = INVADER_START_Y - INVADER_ROW_SPACING * (float)row;
             invaders[index].velocity[0] = 0.18f + 0.01f * (float)row;
             invaders[index].velocity[1] = 0.0f;
             invaders[index].size[0] = 0.085f;
@@ -957,7 +968,7 @@ static void initialize_game_state(Entity *invaders, Entity *bullets, PlayerState
     }
 
     playerState->entity.position[0] = WORLD_WIDTH * 0.5f;
-    playerState->entity.position[1] = 0.10f;
+    playerState->entity.position[1] = PLAYER_START_Y;
     playerState->entity.size[0] = 0.12f;
     playerState->entity.size[1] = 0.075f;
     playerState->entity.active = 1u;
@@ -966,11 +977,13 @@ static void initialize_game_state(Entity *invaders, Entity *bullets, PlayerState
     playerState->hitTimer = 0.0f;
 
     gameState->score = 0u;
-    gameState->lives = 3u;
+    gameState->lives = PLAYER_HIT_POINTS;
+    gameState->maxLives = PLAYER_HIT_POINTS;
     gameState->gameOver = 0u;
     gameState->frameCounter = 0u;
-    gameState->enemyShotCooldown = 0.65f;
+    gameState->enemyShotCooldown = INITIAL_ENEMY_SHOT_COOLDOWN;
     gameState->gameOverTimer = 0.0f;
+    gameState->damageFlashTimer = 0.0f;
 }
 
 static void create_game_buffers(AppState *app) {
@@ -1472,7 +1485,7 @@ static void draw_frame(AppState *app, float deltaTime, float inputAxis, uint32_t
 }
 
 static void update_window_title(AppState *app) {
-    char title[128];
+    char title[192];
 
     if (app->mappedGameState == NULL) {
         return;
@@ -1481,7 +1494,15 @@ static void update_window_title(AppState *app) {
     if (app->mappedGameState->gameOver != 0u) {
         snprintf(title, sizeof(title), "Space Invaders Vulkan - GAME OVER - Score %u", app->mappedGameState->score);
     } else {
-        snprintf(title, sizeof(title), "Space Invaders Vulkan - Score %u - Lives %u", app->mappedGameState->score, app->mappedGameState->lives);
+        snprintf(
+            title,
+            sizeof(title),
+            "Space Invaders Vulkan - Score %u - Hull %u/%u%s",
+            app->mappedGameState->score,
+            app->mappedGameState->lives,
+            app->mappedGameState->maxLives,
+            app->mappedGameState->damageFlashTimer > 0.0f ? " - HIT" : ""
+        );
     }
 
     glfwSetWindowTitle(app->window, title);

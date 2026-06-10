@@ -20,11 +20,12 @@ struct PlayerState {
 struct GameState {
     uint score;
     uint lives;
+    uint maxLives;
     uint gameOver;
     uint frameCounter;
     float enemyShotCooldown;
     float gameOverTimer;
-    vec2 padding;
+    float damageFlashTimer;
 };
 
 layout(std430, binding = 0) buffer InvaderBuffer {
@@ -64,6 +65,9 @@ const uint PHASE_COLLISIONS = 2u;
 const uint PHASE_INVADERS = 3u;
 const float BULLET_OWNER_PLAYER = 0.0;
 const float BULLET_OWNER_ENEMY = 1.0;
+const float PLAYER_DAMAGE_FLASH_SECONDS = 1.0;
+const float DAMAGE_TITLE_FLASH_SECONDS = 0.65;
+const float INVADER_DROP_DISTANCE_FACTOR = 0.90;
 
 bool spawnBullet(vec2 position, vec2 velocity, float owner) {
     for (uint bulletIndex = 0u; bulletIndex < computeData.bulletCount; ++bulletIndex) {
@@ -100,6 +104,10 @@ void main() {
 
         if (playerState.hitTimer > 0.0) {
             playerState.hitTimer = max(0.0, playerState.hitTimer - computeData.deltaTime);
+        }
+
+        if (gameState.damageFlashTimer > 0.0) {
+            gameState.damageFlashTimer = max(0.0, gameState.damageFlashTimer - computeData.deltaTime);
         }
 
         if (gameState.gameOver != 0u) {
@@ -197,7 +205,8 @@ void main() {
                 if (overlaps(bullets[bulletIndex].position, bullets[bulletIndex].size, playerState.entity.position, playerState.entity.size)) {
                     bullets[bulletIndex].isActive = 0u;
                     gameState.lives -= 1u;
-                    playerState.hitTimer = 1.0;
+                    playerState.hitTimer = PLAYER_DAMAGE_FLASH_SECONDS;
+                    gameState.damageFlashTimer = DAMAGE_TITLE_FLASH_SECONDS;
                     if (gameState.lives == 0u) {
                         gameState.gameOver = 1u;
                         gameState.gameOverTimer = 0.0;
@@ -210,20 +219,52 @@ void main() {
     }
 
     if (computeData.phase == PHASE_INVADERS) {
-        if (gameState.gameOver != 0u || id >= computeData.invaderCount || invaders[id].isActive == 0u) {
+        bool formationHitWall = false;
+
+        if (gameState.gameOver != 0u || id != 0u) {
             return;
         }
 
-        invaders[id].position += invaders[id].velocity * computeData.deltaTime;
-        if (invaders[id].position.x > computeData.screenWidth - invaders[id].size.x * 0.5 || invaders[id].position.x < invaders[id].size.x * 0.5) {
-            invaders[id].velocity.x = -invaders[id].velocity.x;
-            invaders[id].position.y -= invaders[id].size.y * 0.75;
+        for (uint invaderIndex = 0u; invaderIndex < computeData.invaderCount; ++invaderIndex) {
+            if (invaders[invaderIndex].isActive == 0u) {
+                continue;
+            }
+
+            invaders[invaderIndex].position += invaders[invaderIndex].velocity * computeData.deltaTime;
+            if (invaders[invaderIndex].position.x > computeData.screenWidth - invaders[invaderIndex].size.x * 0.5 ||
+                invaders[invaderIndex].position.x < invaders[invaderIndex].size.x * 0.5) {
+                formationHitWall = true;
+            }
         }
 
-        if (invaders[id].position.y <= playerState.entity.position.y + playerState.entity.size.y * 0.5) {
-            gameState.lives = 0u;
-            gameState.gameOver = 1u;
-            gameState.gameOverTimer = 0.0;
+        if (formationHitWall) {
+            for (uint invaderIndex = 0u; invaderIndex < computeData.invaderCount; ++invaderIndex) {
+                float minX;
+                float maxX;
+
+                if (invaders[invaderIndex].isActive == 0u) {
+                    continue;
+                }
+
+                minX = invaders[invaderIndex].size.x * 0.5;
+                maxX = computeData.screenWidth - minX;
+                invaders[invaderIndex].velocity.x = -invaders[invaderIndex].velocity.x;
+                invaders[invaderIndex].position.x = clamp(invaders[invaderIndex].position.x, minX, maxX);
+                invaders[invaderIndex].position.y -= invaders[invaderIndex].size.y * INVADER_DROP_DISTANCE_FACTOR;
+            }
+        }
+
+        for (uint invaderIndex = 0u; invaderIndex < computeData.invaderCount; ++invaderIndex) {
+            if (invaders[invaderIndex].isActive == 0u) {
+                continue;
+            }
+
+            if (invaders[invaderIndex].position.y <= playerState.entity.position.y + playerState.entity.size.y * 0.5) {
+                gameState.lives = 0u;
+                gameState.gameOver = 1u;
+                gameState.gameOverTimer = 0.0;
+                return;
+            }
         }
     }
 }
