@@ -1,38 +1,229 @@
 #version 450
 
-struct Invader {
+struct Entity {
     vec2 position;
     vec2 velocity;
-    uint alive;
-    uint padding;
+    vec2 size;
+    vec2 aux;
+    uint isActive;
+    uint spriteIndex;
+    uvec2 padding;
+};
+
+struct PlayerState {
+    Entity entity;
+    float cooldown;
+    float hitTimer;
+    vec2 padding;
+};
+
+struct GameState {
+    uint score;
+    uint lives;
+    uint gameOver;
+    uint frameCounter;
+    float enemyShotCooldown;
+    float gameOverTimer;
+    vec2 padding;
 };
 
 layout(std430, binding = 0) buffer InvaderBuffer {
-    Invader invaders[];
+    Entity invaders[];
 };
 
-layout(push_constant) uniform SceneData {
+layout(std430, binding = 1) buffer BulletBuffer {
+    Entity bullets[];
+};
+
+layout(std430, binding = 2) buffer PlayerBuffer {
+    PlayerState playerState;
+};
+
+layout(std430, binding = 3) buffer GameStateBuffer {
+    GameState gameState;
+};
+
+layout(push_constant) uniform ComputeData {
     float deltaTime;
+    float inputAxis;
     float screenWidth;
+    float screenHeight;
+    float playerSpeed;
+    float bulletSpeed;
     uint invaderCount;
-} scene;
+    uint bulletCount;
+    uint firePressed;
+    uint phase;
+} computeData;
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+const uint PHASE_PLAYER = 0u;
+const uint PHASE_BULLETS = 1u;
+const uint PHASE_COLLISIONS = 2u;
+const uint PHASE_INVADERS = 3u;
+const float BULLET_OWNER_PLAYER = 0.0;
+const float BULLET_OWNER_ENEMY = 1.0;
+
+bool spawnBullet(vec2 position, vec2 velocity, float owner) {
+    for (uint bulletIndex = 0u; bulletIndex < computeData.bulletCount; ++bulletIndex) {
+        if (bullets[bulletIndex].isActive != 0u) {
+            continue;
+        }
+
+        bullets[bulletIndex].isActive = 1u;
+        bullets[bulletIndex].position = position;
+        bullets[bulletIndex].velocity = velocity;
+        bullets[bulletIndex].aux.x = owner;
+        bullets[bulletIndex].spriteIndex = 1u;
+        return true;
+    }
+
+    return false;
+}
+
+bool overlaps(vec2 aPosition, vec2 aSize, vec2 bPosition, vec2 bSize) {
+    vec2 delta = abs(aPosition - bPosition);
+    vec2 threshold = (aSize + bSize) * 0.5;
+    return delta.x <= threshold.x && delta.y <= threshold.y;
+}
+
 void main() {
     uint id = gl_GlobalInvocationID.x;
-    if (id >= scene.invaderCount) {
+
+    if (computeData.phase == PHASE_PLAYER) {
+        if (id != 0u) {
+            return;
+        }
+
+        gameState.frameCounter += 1u;
+
+        if (playerState.hitTimer > 0.0) {
+            playerState.hitTimer = max(0.0, playerState.hitTimer - computeData.deltaTime);
+        }
+
+        if (gameState.gameOver != 0u) {
+            gameState.gameOverTimer += computeData.deltaTime;
+            return;
+        }
+
+        playerState.entity.position.x += computeData.inputAxis * computeData.playerSpeed * computeData.deltaTime;
+        playerState.entity.position.x = clamp(
+            playerState.entity.position.x,
+            playerState.entity.size.x * 0.5,
+            computeData.screenWidth - playerState.entity.size.x * 0.5
+        );
+
+        if (playerState.cooldown > 0.0) {
+            playerState.cooldown = max(0.0, playerState.cooldown - computeData.deltaTime);
+        }
+
+        if (computeData.firePressed != 0u && playerState.cooldown <= 0.0) {
+            if (spawnBullet(
+                vec2(
+                    playerState.entity.position.x,
+                    playerState.entity.position.y + playerState.entity.size.y * 0.75
+                ),
+                vec2(0.0, computeData.bulletSpeed),
+                BULLET_OWNER_PLAYER
+            )) {
+                playerState.cooldown = 0.22;
+            }
+        }
+
+        gameState.enemyShotCooldown = max(0.0, gameState.enemyShotCooldown - computeData.deltaTime);
+        if (gameState.enemyShotCooldown <= 0.0 && gameState.lives > 0u) {
+            uint startIndex = gameState.frameCounter % max(computeData.invaderCount, 1u);
+            for (uint offset = 0u; offset < computeData.invaderCount; ++offset) {
+                uint invaderIndex = (startIndex + offset) % computeData.invaderCount;
+                if (invaders[invaderIndex].isActive == 0u) {
+                    continue;
+                }
+
+                if (spawnBullet(
+                    vec2(
+                        invaders[invaderIndex].position.x,
+                        invaders[invaderIndex].position.y - invaders[invaderIndex].size.y * 0.75
+                    ),
+                    vec2(0.0, -computeData.bulletSpeed * 0.8),
+                    BULLET_OWNER_ENEMY
+                )) {
+                    gameState.enemyShotCooldown = 0.45 + float(gameState.frameCounter % 5u) * 0.04;
+                }
+                break;
+            }
+        }
         return;
     }
 
-    if (invaders[id].alive == 0u) {
+    if (computeData.phase == PHASE_BULLETS) {
+        if (id >= computeData.bulletCount || bullets[id].isActive == 0u) {
+            return;
+        }
+
+        bullets[id].position += bullets[id].velocity * computeData.deltaTime;
+        if (bullets[id].position.y > computeData.screenHeight + bullets[id].size.y || bullets[id].position.y < -bullets[id].size.y) {
+            bullets[id].isActive = 0u;
+        }
         return;
     }
 
-    invaders[id].position.x += invaders[id].velocity.x * scene.deltaTime;
+    if (computeData.phase == PHASE_COLLISIONS) {
+        if (id != 0u || gameState.gameOver != 0u) {
+            return;
+        }
 
-    if (invaders[id].position.x > scene.screenWidth || invaders[id].position.x < 0.0) {
-        invaders[id].velocity.x = -invaders[id].velocity.x;
-        invaders[id].position.y -= 0.05;
+        for (uint bulletIndex = 0u; bulletIndex < computeData.bulletCount; ++bulletIndex) {
+            if (bullets[bulletIndex].isActive == 0u) {
+                continue;
+            }
+
+            if (bullets[bulletIndex].aux.x < 0.5) {
+                for (uint invaderIndex = 0u; invaderIndex < computeData.invaderCount; ++invaderIndex) {
+                    if (invaders[invaderIndex].isActive == 0u) {
+                        continue;
+                    }
+
+                    if (!overlaps(bullets[bulletIndex].position, bullets[bulletIndex].size, invaders[invaderIndex].position, invaders[invaderIndex].size)) {
+                        continue;
+                    }
+
+                    bullets[bulletIndex].isActive = 0u;
+                    invaders[invaderIndex].isActive = 0u;
+                    gameState.score += 10u;
+                    break;
+                }
+            } else if (gameState.lives > 0u && playerState.hitTimer <= 0.0 && playerState.entity.isActive != 0u) {
+                if (overlaps(bullets[bulletIndex].position, bullets[bulletIndex].size, playerState.entity.position, playerState.entity.size)) {
+                    bullets[bulletIndex].isActive = 0u;
+                    gameState.lives -= 1u;
+                    playerState.hitTimer = 1.0;
+                    if (gameState.lives == 0u) {
+                        gameState.gameOver = 1u;
+                        gameState.gameOverTimer = 0.0;
+                    }
+                }
+            }
+        }
+
+        return;
+    }
+
+    if (computeData.phase == PHASE_INVADERS) {
+        if (gameState.gameOver != 0u || id >= computeData.invaderCount || invaders[id].isActive == 0u) {
+            return;
+        }
+
+        invaders[id].position += invaders[id].velocity * computeData.deltaTime;
+        if (invaders[id].position.x > computeData.screenWidth - invaders[id].size.x * 0.5 || invaders[id].position.x < invaders[id].size.x * 0.5) {
+            invaders[id].velocity.x = -invaders[id].velocity.x;
+            invaders[id].position.y -= invaders[id].size.y * 0.75;
+        }
+
+        if (invaders[id].position.y <= playerState.entity.position.y + playerState.entity.size.y * 0.5) {
+            gameState.lives = 0u;
+            gameState.gameOver = 1u;
+            gameState.gameOverTimer = 0.0;
+        }
     }
 }

@@ -47,9 +47,9 @@ add_executable(space_invaders_demo
 add_dependencies(space_invaders_demo space_invaders_shaders)
 
 target_compile_definitions(space_invaders_demo PRIVATE
-    PROJECT_COMPUTE_SHADER_PATH="shaders/invaders.comp.spv"
-    PROJECT_VERTEX_SHADER_PATH="shaders/invaders.vert.spv"
-    PROJECT_FRAGMENT_SHADER_PATH="shaders/invaders.frag.spv"
+    PROJECT_COMPUTE_SHADER_PATH="${SHADER_OUTPUT_DIR}/invaders.comp.spv"
+    PROJECT_VERTEX_SHADER_PATH="${SHADER_OUTPUT_DIR}/invaders.vert.spv"
+    PROJECT_FRAGMENT_SHADER_PATH="${SHADER_OUTPUT_DIR}/invaders.frag.spv"
 )
 target_link_libraries(space_invaders_demo PRIVATE Vulkan::Vulkan glfw)
 

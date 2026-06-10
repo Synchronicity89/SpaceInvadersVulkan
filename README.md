@@ -1,6 +1,6 @@
 # Space Invaders Vulkan Compute Demo Environment
 
-This workspace is a minimal low-level Vulkan environment for a GPU-driven Space Invaders style demo:
+This workspace is a low-level Vulkan environment for a GPU-driven Space Invaders style demo:
 
 - Host code in C.
 - Compute, vertex, and fragment shaders in GLSL compiled to SPIR-V.
@@ -8,11 +8,11 @@ This workspace is a minimal low-level Vulkan environment for a GPU-driven Space 
 - No engine dependency.
 - Cross-vendor through the Vulkan loader and vendor drivers.
 
-The sample now renders invaders as GPU-driven point sprites. Each frame:
+The sample now renders textured invader, bullet, and player quads. Each frame:
 
-1. A compute shader updates invader positions in a storage buffer.
-2. A graphics pipeline reads that same buffer in the vertex shader.
-3. A fragment shader draws bright circular invader dots into the swapchain image.
+1. A compute shader updates player state, friendly and enemy bullets, collisions, score, lives, and invaders in GPU storage buffers.
+2. Graphics draws instanced quads that read entity state directly from those buffers.
+3. A sampled sprite atlas stored in device-local image memory gives the entities a retro sprite look.
 
 ## Prerequisites
 
@@ -52,6 +52,19 @@ cmake --build --preset debug
 ./build/debug/space_invaders_demo
 ```
 
+Controls:
+
+- `A` or Left Arrow: move left.
+- `D` or Right Arrow: move right.
+- `Space`: fire bullets.
+
+Gameplay:
+
+- The player ship now renders from the bottom of the screen.
+- Invaders can fire back.
+- Score and remaining lives are shown in the window title.
+- When lives reach zero or invaders reach the player line, the game enters a short game-over flow.
+
 For a short non-interactive smoke test:
 
 ```bash
@@ -62,15 +75,15 @@ Expected output:
 
 - Vulkan instance creation succeeds.
 - A graphics-and-compute capable GPU is selected.
-- A window opens and presents animated invader point sprites.
+- A window opens and presents animated textured invaders, bullets, and the player ship from a bottom-up perspective.
 - In `--frames` mode, the app exits automatically after the requested number of frames.
 
 ## Workspace Layout
 
-- `src/main.c`: Vulkan host-side setup and compute dispatch.
+- `src/main.c`: Vulkan host-side setup, staged uploads, compute simulation, and graphics rendering.
 - `shaders/invaders.comp`: GPU update kernel.
-- `shaders/invaders.vert`: Graphics shader that reads invaders from the storage buffer.
-- `shaders/invaders.frag`: Point-sprite fragment shader.
+- `shaders/invaders.vert`: Instanced quad vertex shader that reads GPU entity buffers.
+- `shaders/invaders.frag`: Sampled sprite fragment shader.
 - `.vscode/tasks.json`: Configure, build, and run tasks.
 - `.vscode/launch.json`: Debug launch for the demo.
 
@@ -83,6 +96,6 @@ Expected output:
 
 ## Next Steps
 
-1. Split state into multiple storage buffers for invaders, bullets, and collisions.
-2. Replace point sprites with instanced textured quads.
-3. Add staging buffers and device-local VRAM for larger simulation data sets.
+1. Add distinct enemy projectile sprites or color variants.
+2. Move more simulation state into compact GPU-side structs or packed bitfields.
+3. Add audio and a proper victory state when all invaders are cleared.

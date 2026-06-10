@@ -21,30 +21,80 @@
 
 #define WINDOW_WIDTH 1280
 #define WINDOW_HEIGHT 720
-#define INVADER_COUNT 256u
+#define WORLD_WIDTH 1.8f
+#define WORLD_HEIGHT 1.0f
+#define INVADER_ROWS 5u
+#define INVADER_COLUMNS 12u
+#define INVADER_COUNT (INVADER_ROWS * INVADER_COLUMNS)
+#define BULLET_COUNT 64u
 #define WORKGROUP_SIZE 64u
 #define MAX_SWAPCHAIN_IMAGES 8u
 #define MAX_FRAMES_IN_FLIGHT 2u
+#define SPRITE_WIDTH 16u
+#define SPRITE_HEIGHT 16u
+#define SPRITE_COUNT 3u
+#define SPRITE_ATLAS_WIDTH (SPRITE_WIDTH * SPRITE_COUNT)
+#define SPRITE_ATLAS_HEIGHT SPRITE_HEIGHT
 
-typedef struct Invader {
+enum EntityKind {
+    ENTITY_INVADER = 0u,
+    ENTITY_BULLET = 1u,
+    ENTITY_PLAYER = 2u
+};
+
+enum ComputePhase {
+    PHASE_PLAYER = 0u,
+    PHASE_BULLETS = 1u,
+    PHASE_COLLISIONS = 2u,
+    PHASE_INVADERS = 3u
+};
+
+typedef struct Entity {
     float position[2];
     float velocity[2];
-    uint32_t alive;
-    uint32_t padding;
-} Invader;
+    float size[2];
+    float aux[2];
+    uint32_t active;
+    uint32_t spriteIndex;
+    uint32_t padding[2];
+} Entity;
 
-typedef struct SceneData {
+typedef struct PlayerState {
+    Entity entity;
+    float cooldown;
+    float hitTimer;
+    float padding[2];
+} PlayerState;
+
+typedef struct GameState {
+    uint32_t score;
+    uint32_t lives;
+    uint32_t gameOver;
+    uint32_t frameCounter;
+    float enemyShotCooldown;
+    float gameOverTimer;
+    float padding[2];
+} GameState;
+
+typedef struct ComputePushConstants {
     float deltaTime;
-    float screenWidth;
-    uint32_t invaderCount;
-} SceneData;
-
-typedef struct RenderData {
+    float inputAxis;
     float screenWidth;
     float screenHeight;
-    float pointSize;
+    float playerSpeed;
+    float bulletSpeed;
     uint32_t invaderCount;
-} RenderData;
+    uint32_t bulletCount;
+    uint32_t firePressed;
+    uint32_t phase;
+} ComputePushConstants;
+
+typedef struct RenderPushConstants {
+    float screenWidth;
+    float screenHeight;
+    uint32_t entityKind;
+    uint32_t entityCount;
+} RenderPushConstants;
 
 typedef struct AppState {
     GLFWwindow *window;
@@ -65,8 +115,23 @@ typedef struct AppState {
     VkImageView swapchainImageViews[MAX_SWAPCHAIN_IMAGES];
     VkFramebuffer swapchainFramebuffers[MAX_SWAPCHAIN_IMAGES];
 
+    VkCommandPool commandPool;
+    VkCommandBuffer commandBuffers[MAX_SWAPCHAIN_IMAGES];
+
     VkBuffer invaderBuffer;
     VkDeviceMemory invaderMemory;
+    VkBuffer bulletBuffer;
+    VkDeviceMemory bulletMemory;
+    VkBuffer playerBuffer;
+    VkDeviceMemory playerMemory;
+    VkBuffer gameStateBuffer;
+    VkDeviceMemory gameStateMemory;
+    GameState *mappedGameState;
+
+    VkImage spriteAtlasImage;
+    VkDeviceMemory spriteAtlasMemory;
+    VkImageView spriteAtlasImageView;
+    VkSampler spriteAtlasSampler;
 
     VkDescriptorSetLayout descriptorSetLayout;
     VkDescriptorPool descriptorPool;
@@ -77,9 +142,6 @@ typedef struct AppState {
     VkRenderPass renderPass;
     VkPipelineLayout graphicsPipelineLayout;
     VkPipeline graphicsPipeline;
-
-    VkCommandPool commandPool;
-    VkCommandBuffer commandBuffers[MAX_SWAPCHAIN_IMAGES];
 
     VkSemaphore imageAvailableSemaphores[MAX_FRAMES_IN_FLIGHT];
     VkSemaphore renderFinishedSemaphores[MAX_FRAMES_IN_FLIGHT];
@@ -191,6 +253,10 @@ static void init_window(AppState *app) {
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    if (app->maxFrames > 0u) {
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    }
+
     app->window = glfwCreateWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "Space Invaders Vulkan", NULL, NULL);
     if (app->window == NULL) {
         fail_message("Failed to create GLFW window.");
@@ -210,7 +276,7 @@ static void create_instance(AppState *app) {
     memset(&appInfo, 0, sizeof(appInfo));
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "SpaceInvadersVulkan";
-    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 2, 0);
+    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 3, 0);
     appInfo.pEngineName = "none";
     appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 0, 0);
     appInfo.apiVersion = VK_API_VERSION_1_2;
@@ -246,7 +312,6 @@ static bool device_supports_swapchain(VkPhysicalDevice physicalDevice) {
     }
 
     check_vk(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &extensionCount, extensions), "Failed to enumerate device extensions");
-
     for (index = 0; index < extensionCount; ++index) {
         if (strcmp(extensions[index].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
             foundSwapchain = true;
@@ -348,27 +413,395 @@ static void create_device(AppState *app) {
     vkGetDeviceQueue(app->device, app->queueFamilyIndex, 0, &app->queue);
 }
 
+static void create_command_pool(AppState *app) {
+    VkCommandPoolCreateInfo poolCreateInfo;
+
+    memset(&poolCreateInfo, 0, sizeof(poolCreateInfo));
+    poolCreateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolCreateInfo.queueFamilyIndex = app->queueFamilyIndex;
+    poolCreateInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    check_vk(vkCreateCommandPool(app->device, &poolCreateInfo, NULL, &app->commandPool), "Failed to create command pool");
+}
+
+static VkCommandBuffer begin_single_time_commands(AppState *app) {
+    VkCommandBufferAllocateInfo allocateInfo;
+    VkCommandBufferBeginInfo beginInfo;
+    VkCommandBuffer commandBuffer;
+
+    memset(&allocateInfo, 0, sizeof(allocateInfo));
+    allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocateInfo.commandPool = app->commandPool;
+    allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocateInfo.commandBufferCount = 1;
+    check_vk(vkAllocateCommandBuffers(app->device, &allocateInfo, &commandBuffer), "Failed to allocate transient command buffer");
+
+    memset(&beginInfo, 0, sizeof(beginInfo));
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check_vk(vkBeginCommandBuffer(commandBuffer, &beginInfo), "Failed to begin transient command buffer");
+
+    return commandBuffer;
+}
+
+static void end_single_time_commands(AppState *app, VkCommandBuffer commandBuffer) {
+    VkSubmitInfo submitInfo;
+
+    check_vk(vkEndCommandBuffer(commandBuffer), "Failed to end transient command buffer");
+
+    memset(&submitInfo, 0, sizeof(submitInfo));
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &commandBuffer;
+
+    check_vk(vkQueueSubmit(app->queue, 1, &submitInfo, VK_NULL_HANDLE), "Failed to submit transient command buffer");
+    check_vk(vkQueueWaitIdle(app->queue), "Failed waiting for transient command buffer");
+    vkFreeCommandBuffers(app->device, app->commandPool, 1, &commandBuffer);
+}
+
+static void create_buffer(AppState *app, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkBuffer *bufferOut, VkDeviceMemory *memoryOut) {
+    VkBufferCreateInfo bufferCreateInfo;
+    VkMemoryRequirements memoryRequirements;
+    VkMemoryAllocateInfo allocateInfo;
+    VkPhysicalDeviceMemoryProperties memoryProperties;
+
+    memset(&bufferCreateInfo, 0, sizeof(bufferCreateInfo));
+    bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferCreateInfo.size = size;
+    bufferCreateInfo.usage = usage;
+    bufferCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check_vk(vkCreateBuffer(app->device, &bufferCreateInfo, NULL, bufferOut), "Failed to create buffer");
+
+    vkGetBufferMemoryRequirements(app->device, *bufferOut, &memoryRequirements);
+    vkGetPhysicalDeviceMemoryProperties(app->physicalDevice, &memoryProperties);
+
+    memset(&allocateInfo, 0, sizeof(allocateInfo));
+    allocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocateInfo.allocationSize = memoryRequirements.size;
+    allocateInfo.memoryTypeIndex = find_memory_type(&memoryProperties, memoryRequirements.memoryTypeBits, properties);
+    check_vk(vkAllocateMemory(app->device, &allocateInfo, NULL, memoryOut), "Failed to allocate buffer memory");
+    check_vk(vkBindBufferMemory(app->device, *bufferOut, *memoryOut, 0), "Failed to bind buffer memory");
+}
+
+static void copy_buffer(AppState *app, VkBuffer sourceBuffer, VkBuffer destinationBuffer, VkDeviceSize size) {
+    VkCommandBuffer commandBuffer = begin_single_time_commands(app);
+    VkBufferCopy copyRegion;
+
+    memset(&copyRegion, 0, sizeof(copyRegion));
+    copyRegion.size = size;
+    vkCmdCopyBuffer(commandBuffer, sourceBuffer, destinationBuffer, 1, &copyRegion);
+    end_single_time_commands(app, commandBuffer);
+}
+
+static void create_device_local_buffer_from_data(AppState *app, const void *data, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bufferOut, VkDeviceMemory *memoryOut) {
+    VkBuffer stagingBuffer;
+    VkDeviceMemory stagingMemory;
+    void *mappedData = NULL;
+
+    create_buffer(
+        app,
+        size,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        &stagingBuffer,
+        &stagingMemory
+    );
+
+    check_vk(vkMapMemory(app->device, stagingMemory, 0, size, 0, &mappedData), "Failed to map staging buffer");
+    memcpy(mappedData, data, (size_t)size);
+    vkUnmapMemory(app->device, stagingMemory);
+
+    create_buffer(
+        app,
+        size,
+        usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        bufferOut,
+        memoryOut
+    );
+
+    copy_buffer(app, stagingBuffer, *bufferOut, size);
+
+    vkDestroyBuffer(app->device, stagingBuffer, NULL);
+    vkFreeMemory(app->device, stagingMemory, NULL);
+}
+
+static void create_host_visible_buffer_from_data(AppState *app, const void *data, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bufferOut, VkDeviceMemory *memoryOut, void **mappedDataOut) {
+    create_buffer(
+        app,
+        size,
+        usage,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        bufferOut,
+        memoryOut
+    );
+
+    check_vk(vkMapMemory(app->device, *memoryOut, 0, size, 0, mappedDataOut), "Failed to map host-visible buffer");
+    memcpy(*mappedDataOut, data, (size_t)size);
+}
+
+static void create_image(AppState *app, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, VkImage *imageOut, VkDeviceMemory *memoryOut) {
+    VkImageCreateInfo imageCreateInfo;
+    VkMemoryRequirements memoryRequirements;
+    VkMemoryAllocateInfo allocateInfo;
+    VkPhysicalDeviceMemoryProperties memoryProperties;
+
+    memset(&imageCreateInfo, 0, sizeof(imageCreateInfo));
+    imageCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageCreateInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageCreateInfo.extent.width = width;
+    imageCreateInfo.extent.height = height;
+    imageCreateInfo.extent.depth = 1;
+    imageCreateInfo.mipLevels = 1;
+    imageCreateInfo.arrayLayers = 1;
+    imageCreateInfo.format = format;
+    imageCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    imageCreateInfo.usage = usage;
+    imageCreateInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check_vk(vkCreateImage(app->device, &imageCreateInfo, NULL, imageOut), "Failed to create image");
+
+    vkGetImageMemoryRequirements(app->device, *imageOut, &memoryRequirements);
+    vkGetPhysicalDeviceMemoryProperties(app->physicalDevice, &memoryProperties);
+
+    memset(&allocateInfo, 0, sizeof(allocateInfo));
+    allocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocateInfo.allocationSize = memoryRequirements.size;
+    allocateInfo.memoryTypeIndex = find_memory_type(&memoryProperties, memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check_vk(vkAllocateMemory(app->device, &allocateInfo, NULL, memoryOut), "Failed to allocate image memory");
+    check_vk(vkBindImageMemory(app->device, *imageOut, *memoryOut, 0), "Failed to bind image memory");
+}
+
+static void transition_image_layout(AppState *app, VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout) {
+    VkCommandBuffer commandBuffer = begin_single_time_commands(app);
+    VkImageMemoryBarrier barrier;
+    VkPipelineStageFlags sourceStage;
+    VkPipelineStageFlags destinationStage;
+
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = oldLayout;
+    barrier.newLayout = newLayout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.baseMipLevel = 0;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.baseArrayLayer = 0;
+    barrier.subresourceRange.layerCount = 1;
+
+    if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        barrier.srcAccessMask = 0;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        sourceStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        destinationStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    } else if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        sourceStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        destinationStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    } else {
+        fail_message("Unsupported image layout transition.");
+        return;
+    }
+
+    vkCmdPipelineBarrier(
+        commandBuffer,
+        sourceStage,
+        destinationStage,
+        0,
+        0,
+        NULL,
+        0,
+        NULL,
+        1,
+        &barrier
+    );
+    end_single_time_commands(app, commandBuffer);
+}
+
+static void copy_buffer_to_image(AppState *app, VkBuffer buffer, VkImage image, uint32_t width, uint32_t height) {
+    VkCommandBuffer commandBuffer = begin_single_time_commands(app);
+    VkBufferImageCopy copyRegion;
+
+    memset(&copyRegion, 0, sizeof(copyRegion));
+    copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copyRegion.imageSubresource.layerCount = 1;
+    copyRegion.imageExtent.width = width;
+    copyRegion.imageExtent.height = height;
+    copyRegion.imageExtent.depth = 1;
+
+    vkCmdCopyBufferToImage(commandBuffer, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+    end_single_time_commands(app, commandBuffer);
+}
+
+static void paint_sprite(uint8_t *atlasPixels, uint32_t originX, const char *const rows[SPRITE_HEIGHT], const uint8_t color[4]) {
+    uint32_t y;
+
+    for (y = 0; y < SPRITE_HEIGHT; ++y) {
+        uint32_t x;
+        for (x = 0; x < SPRITE_WIDTH; ++x) {
+            uint32_t atlasIndex;
+            if (rows[y][x] == '.') {
+                continue;
+            }
+
+            atlasIndex = ((y * SPRITE_ATLAS_WIDTH) + originX + x) * 4u;
+            atlasPixels[atlasIndex + 0u] = color[0];
+            atlasPixels[atlasIndex + 1u] = color[1];
+            atlasPixels[atlasIndex + 2u] = color[2];
+            atlasPixels[atlasIndex + 3u] = color[3];
+        }
+    }
+}
+
+static void create_sprite_atlas(AppState *app) {
+    static const char *const invaderRows[SPRITE_HEIGHT] = {
+        "................",
+        "....##....##....",
+        ".....######.....",
+        "...##########...",
+        "..############..",
+        "..##.######.##..",
+        "..############..",
+        "....##.##.##....",
+        "...##..##..##...",
+        "..##........##..",
+        "..##........##..",
+        "................",
+        "................",
+        "................",
+        "................",
+        "................"
+    };
+    static const char *const bulletRows[SPRITE_HEIGHT] = {
+        "................",
+        ".......##.......",
+        "......####......",
+        "......####......",
+        "......####......",
+        "......####......",
+        "......####......",
+        "......####......",
+        "......####......",
+        "......####......",
+        "......####......",
+        ".......##.......",
+        "................",
+        "................",
+        "................",
+        "................"
+    };
+    static const char *const playerRows[SPRITE_HEIGHT] = {
+        "................",
+        "................",
+        ".......##.......",
+        "......####......",
+        "......####......",
+        ".....######.....",
+        "....########....",
+        "...##########...",
+        "..############..",
+        "################",
+        "################",
+        "..###......###..",
+        "..##........##..",
+        "................",
+        "................",
+        "................"
+    };
+    static const uint8_t invaderColor[4] = { 120u, 255u, 120u, 255u };
+    static const uint8_t bulletColor[4] = { 255u, 232u, 96u, 255u };
+    static const uint8_t playerColor[4] = { 96u, 208u, 255u, 255u };
+    uint8_t *atlasPixels;
+    VkDeviceSize atlasSize = (VkDeviceSize)(SPRITE_ATLAS_WIDTH * SPRITE_ATLAS_HEIGHT * 4u);
+    VkBuffer stagingBuffer;
+    VkDeviceMemory stagingMemory;
+    void *mappedData = NULL;
+    VkImageViewCreateInfo imageViewCreateInfo;
+    VkSamplerCreateInfo samplerCreateInfo;
+
+    atlasPixels = (uint8_t *)calloc((size_t)atlasSize, 1u);
+    if (atlasPixels == NULL) {
+        fail_message("Failed to allocate sprite atlas pixels.");
+    }
+
+    paint_sprite(atlasPixels, 0u, invaderRows, invaderColor);
+    paint_sprite(atlasPixels, SPRITE_WIDTH, bulletRows, bulletColor);
+    paint_sprite(atlasPixels, SPRITE_WIDTH * 2u, playerRows, playerColor);
+
+    create_buffer(
+        app,
+        atlasSize,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        &stagingBuffer,
+        &stagingMemory
+    );
+
+    check_vk(vkMapMemory(app->device, stagingMemory, 0, atlasSize, 0, &mappedData), "Failed to map sprite atlas staging buffer");
+    memcpy(mappedData, atlasPixels, (size_t)atlasSize);
+    vkUnmapMemory(app->device, stagingMemory);
+    free(atlasPixels);
+
+    create_image(
+        app,
+        SPRITE_ATLAS_WIDTH,
+        SPRITE_ATLAS_HEIGHT,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        &app->spriteAtlasImage,
+        &app->spriteAtlasMemory
+    );
+    transition_image_layout(app, app->spriteAtlasImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    copy_buffer_to_image(app, stagingBuffer, app->spriteAtlasImage, SPRITE_ATLAS_WIDTH, SPRITE_ATLAS_HEIGHT);
+    transition_image_layout(app, app->spriteAtlasImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    vkDestroyBuffer(app->device, stagingBuffer, NULL);
+    vkFreeMemory(app->device, stagingMemory, NULL);
+
+    memset(&imageViewCreateInfo, 0, sizeof(imageViewCreateInfo));
+    imageViewCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    imageViewCreateInfo.image = app->spriteAtlasImage;
+    imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    imageViewCreateInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    imageViewCreateInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    imageViewCreateInfo.subresourceRange.levelCount = 1;
+    imageViewCreateInfo.subresourceRange.layerCount = 1;
+    check_vk(vkCreateImageView(app->device, &imageViewCreateInfo, NULL, &app->spriteAtlasImageView), "Failed to create sprite atlas image view");
+
+    memset(&samplerCreateInfo, 0, sizeof(samplerCreateInfo));
+    samplerCreateInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCreateInfo.magFilter = VK_FILTER_NEAREST;
+    samplerCreateInfo.minFilter = VK_FILTER_NEAREST;
+    samplerCreateInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCreateInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCreateInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCreateInfo.maxAnisotropy = 1.0f;
+    samplerCreateInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+    samplerCreateInfo.unnormalizedCoordinates = VK_FALSE;
+    samplerCreateInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    check_vk(vkCreateSampler(app->device, &samplerCreateInfo, NULL, &app->spriteAtlasSampler), "Failed to create sprite atlas sampler");
+}
+
 static VkSurfaceFormatKHR choose_surface_format(const VkSurfaceFormatKHR *formats, uint32_t formatCount) {
     uint32_t index;
-
     for (index = 0; index < formatCount; ++index) {
         if (formats[index].format == VK_FORMAT_B8G8R8A8_UNORM && formats[index].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             return formats[index];
         }
     }
-
     return formats[0];
 }
 
 static VkPresentModeKHR choose_present_mode(const VkPresentModeKHR *presentModes, uint32_t presentModeCount) {
     uint32_t index;
-
     for (index = 0; index < presentModeCount; ++index) {
         if (presentModes[index] == VK_PRESENT_MODE_MAILBOX_KHR) {
             return presentModes[index];
         }
     }
-
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
@@ -428,6 +861,7 @@ static void create_swapchain(AppState *app) {
 
     check_vk(vkGetPhysicalDeviceSurfacePresentModesKHR(app->physicalDevice, app->surface, &presentModeCount, NULL), "Failed to get present modes");
     if (presentModeCount == 0u) {
+        free(formats);
         fail_message("No Vulkan present modes are available.");
     }
 
@@ -447,6 +881,8 @@ static void create_swapchain(AppState *app) {
         imageCount = capabilities.maxImageCount;
     }
     if (imageCount > MAX_SWAPCHAIN_IMAGES) {
+        free(presentModes);
+        free(formats);
         fail_message("Swapchain requires more images than this demo allocates.");
     }
 
@@ -464,7 +900,6 @@ static void create_swapchain(AppState *app) {
     createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     createInfo.presentMode = presentMode;
     createInfo.clipped = VK_TRUE;
-
     check_vk(vkCreateSwapchainKHR(app->device, &createInfo, NULL, &app->swapchain), "Failed to create swapchain");
 
     check_vk(vkGetSwapchainImagesKHR(app->device, app->swapchain, &imageCount, NULL), "Failed to get swapchain images");
@@ -472,7 +907,6 @@ static void create_swapchain(AppState *app) {
     check_vk(vkGetSwapchainImagesKHR(app->device, app->swapchain, &imageCount, app->swapchainImages), "Failed to get swapchain images");
 
     app->swapchainFormat = surfaceFormat.format;
-
     free(presentModes);
     free(formats);
 
@@ -485,94 +919,123 @@ static void create_swapchain(AppState *app) {
         imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         imageViewCreateInfo.format = app->swapchainFormat;
         imageViewCreateInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        imageViewCreateInfo.subresourceRange.baseMipLevel = 0;
         imageViewCreateInfo.subresourceRange.levelCount = 1;
-        imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
         imageViewCreateInfo.subresourceRange.layerCount = 1;
-
         check_vk(vkCreateImageView(app->device, &imageViewCreateInfo, NULL, &app->swapchainImageViews[index]), "Failed to create image view");
     }
 }
 
-static void create_invader_buffer(AppState *app) {
-    VkBufferCreateInfo bufferCreateInfo;
-    VkMemoryRequirements memoryRequirements;
-    VkMemoryAllocateInfo allocateInfo;
-    VkPhysicalDeviceMemoryProperties memoryProperties;
-    Invader *mappedInvaders;
-    VkResult result;
-    uint32_t index;
+static void initialize_game_state(Entity *invaders, Entity *bullets, PlayerState *playerState, GameState *gameState) {
+    uint32_t row;
+    uint32_t column;
 
-    memset(&bufferCreateInfo, 0, sizeof(bufferCreateInfo));
-    bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferCreateInfo.size = sizeof(Invader) * INVADER_COUNT;
-    bufferCreateInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    bufferCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    memset(invaders, 0, sizeof(Entity) * INVADER_COUNT);
+    memset(bullets, 0, sizeof(Entity) * BULLET_COUNT);
+    memset(playerState, 0, sizeof(PlayerState));
+    memset(gameState, 0, sizeof(GameState));
 
-    check_vk(vkCreateBuffer(app->device, &bufferCreateInfo, NULL, &app->invaderBuffer), "Failed to create invader buffer");
-
-    vkGetBufferMemoryRequirements(app->device, app->invaderBuffer, &memoryRequirements);
-    vkGetPhysicalDeviceMemoryProperties(app->physicalDevice, &memoryProperties);
-
-    memset(&allocateInfo, 0, sizeof(allocateInfo));
-    allocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocateInfo.allocationSize = memoryRequirements.size;
-    allocateInfo.memoryTypeIndex = find_memory_type(
-        &memoryProperties,
-        memoryRequirements.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-    );
-
-    check_vk(vkAllocateMemory(app->device, &allocateInfo, NULL, &app->invaderMemory), "Failed to allocate invader memory");
-    check_vk(vkBindBufferMemory(app->device, app->invaderBuffer, app->invaderMemory, 0), "Failed to bind invader memory");
-
-    result = vkMapMemory(app->device, app->invaderMemory, 0, bufferCreateInfo.size, 0, (void **)&mappedInvaders);
-    check_vk(result, "Failed to map invader buffer memory");
-
-    for (index = 0; index < INVADER_COUNT; ++index) {
-        uint32_t row = index / 32u;
-        uint32_t column = index % 32u;
-        mappedInvaders[index].position[0] = 0.1f + 0.05f * (float)column;
-        mappedInvaders[index].position[1] = 0.9f - 0.08f * (float)row;
-        mappedInvaders[index].velocity[0] = 0.25f;
-        mappedInvaders[index].velocity[1] = 0.0f;
-        mappedInvaders[index].alive = 1u;
-        mappedInvaders[index].padding = 0u;
+    for (row = 0; row < INVADER_ROWS; ++row) {
+        for (column = 0; column < INVADER_COLUMNS; ++column) {
+            uint32_t index = row * INVADER_COLUMNS + column;
+            invaders[index].position[0] = 0.22f + 0.11f * (float)column;
+            invaders[index].position[1] = 0.82f - 0.10f * (float)row;
+            invaders[index].velocity[0] = 0.18f + 0.01f * (float)row;
+            invaders[index].velocity[1] = 0.0f;
+            invaders[index].size[0] = 0.085f;
+            invaders[index].size[1] = 0.060f;
+            invaders[index].active = 1u;
+            invaders[index].spriteIndex = ENTITY_INVADER;
+        }
     }
 
-    vkUnmapMemory(app->device, app->invaderMemory);
+    for (column = 0; column < BULLET_COUNT; ++column) {
+        bullets[column].size[0] = 0.020f;
+        bullets[column].size[1] = 0.055f;
+        bullets[column].spriteIndex = ENTITY_BULLET;
+        bullets[column].active = 0u;
+        bullets[column].aux[0] = 0.0f;
+    }
+
+    playerState->entity.position[0] = WORLD_WIDTH * 0.5f;
+    playerState->entity.position[1] = 0.10f;
+    playerState->entity.size[0] = 0.12f;
+    playerState->entity.size[1] = 0.075f;
+    playerState->entity.active = 1u;
+    playerState->entity.spriteIndex = ENTITY_PLAYER;
+    playerState->cooldown = 0.0f;
+    playerState->hitTimer = 0.0f;
+
+    gameState->score = 0u;
+    gameState->lives = 3u;
+    gameState->gameOver = 0u;
+    gameState->frameCounter = 0u;
+    gameState->enemyShotCooldown = 0.65f;
+    gameState->gameOverTimer = 0.0f;
+}
+
+static void create_game_buffers(AppState *app) {
+    Entity invaders[INVADER_COUNT];
+    Entity bullets[BULLET_COUNT];
+    PlayerState playerState;
+    GameState gameState;
+
+    initialize_game_state(invaders, bullets, &playerState, &gameState);
+
+    create_device_local_buffer_from_data(app, invaders, sizeof(invaders), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &app->invaderBuffer, &app->invaderMemory);
+    create_device_local_buffer_from_data(app, bullets, sizeof(bullets), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &app->bulletBuffer, &app->bulletMemory);
+    create_device_local_buffer_from_data(app, &playerState, sizeof(playerState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &app->playerBuffer, &app->playerMemory);
+    create_host_visible_buffer_from_data(app, &gameState, sizeof(gameState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &app->gameStateBuffer, &app->gameStateMemory, (void **)&app->mappedGameState);
 }
 
 static void create_descriptor_resources(AppState *app) {
-    VkDescriptorSetLayoutBinding layoutBinding;
+    VkDescriptorSetLayoutBinding bindings[5];
     VkDescriptorSetLayoutCreateInfo layoutCreateInfo;
-    VkDescriptorPoolSize poolSize;
+    VkDescriptorPoolSize poolSizes[2];
     VkDescriptorPoolCreateInfo poolCreateInfo;
     VkDescriptorSetAllocateInfo allocateInfo;
-    VkDescriptorBufferInfo bufferInfo;
-    VkWriteDescriptorSet writeDescriptorSet;
+    VkDescriptorBufferInfo bufferInfos[4];
+    VkDescriptorImageInfo imageInfo;
+    VkWriteDescriptorSet writeDescriptorSets[5];
 
-    memset(&layoutBinding, 0, sizeof(layoutBinding));
-    layoutBinding.binding = 0;
-    layoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    layoutBinding.descriptorCount = 1;
-    layoutBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+    memset(bindings, 0, sizeof(bindings));
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+    bindings[3].binding = 3;
+    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[3].descriptorCount = 1;
+    bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[4].binding = 4;
+    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[4].descriptorCount = 1;
+    bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     memset(&layoutCreateInfo, 0, sizeof(layoutCreateInfo));
     layoutCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutCreateInfo.bindingCount = 1;
-    layoutCreateInfo.pBindings = &layoutBinding;
+    layoutCreateInfo.bindingCount = 5;
+    layoutCreateInfo.pBindings = bindings;
     check_vk(vkCreateDescriptorSetLayout(app->device, &layoutCreateInfo, NULL, &app->descriptorSetLayout), "Failed to create descriptor set layout");
 
-    memset(&poolSize, 0, sizeof(poolSize));
-    poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = 1;
+    memset(poolSizes, 0, sizeof(poolSizes));
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    poolSizes[0].descriptorCount = 4;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    poolSizes[1].descriptorCount = 1;
 
     memset(&poolCreateInfo, 0, sizeof(poolCreateInfo));
     poolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolCreateInfo.poolSizeCount = 2;
+    poolCreateInfo.pPoolSizes = poolSizes;
     poolCreateInfo.maxSets = 1;
-    poolCreateInfo.poolSizeCount = 1;
-    poolCreateInfo.pPoolSizes = &poolSize;
     check_vk(vkCreateDescriptorPool(app->device, &poolCreateInfo, NULL, &app->descriptorPool), "Failed to create descriptor pool");
 
     memset(&allocateInfo, 0, sizeof(allocateInfo));
@@ -582,19 +1045,53 @@ static void create_descriptor_resources(AppState *app) {
     allocateInfo.pSetLayouts = &app->descriptorSetLayout;
     check_vk(vkAllocateDescriptorSets(app->device, &allocateInfo, &app->descriptorSet), "Failed to allocate descriptor set");
 
-    memset(&bufferInfo, 0, sizeof(bufferInfo));
-    bufferInfo.buffer = app->invaderBuffer;
-    bufferInfo.offset = 0;
-    bufferInfo.range = VK_WHOLE_SIZE;
+    memset(bufferInfos, 0, sizeof(bufferInfos));
+    bufferInfos[0].buffer = app->invaderBuffer;
+    bufferInfos[0].range = VK_WHOLE_SIZE;
+    bufferInfos[1].buffer = app->bulletBuffer;
+    bufferInfos[1].range = VK_WHOLE_SIZE;
+    bufferInfos[2].buffer = app->playerBuffer;
+    bufferInfos[2].range = VK_WHOLE_SIZE;
+    bufferInfos[3].buffer = app->gameStateBuffer;
+    bufferInfos[3].range = VK_WHOLE_SIZE;
 
-    memset(&writeDescriptorSet, 0, sizeof(writeDescriptorSet));
-    writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writeDescriptorSet.dstSet = app->descriptorSet;
-    writeDescriptorSet.dstBinding = 0;
-    writeDescriptorSet.descriptorCount = 1;
-    writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writeDescriptorSet.pBufferInfo = &bufferInfo;
-    vkUpdateDescriptorSets(app->device, 1, &writeDescriptorSet, 0, NULL);
+    memset(&imageInfo, 0, sizeof(imageInfo));
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfo.imageView = app->spriteAtlasImageView;
+    imageInfo.sampler = app->spriteAtlasSampler;
+
+    memset(writeDescriptorSets, 0, sizeof(writeDescriptorSets));
+    writeDescriptorSets[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSets[0].dstSet = app->descriptorSet;
+    writeDescriptorSets[0].dstBinding = 0;
+    writeDescriptorSets[0].descriptorCount = 1;
+    writeDescriptorSets[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writeDescriptorSets[0].pBufferInfo = &bufferInfos[0];
+    writeDescriptorSets[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSets[1].dstSet = app->descriptorSet;
+    writeDescriptorSets[1].dstBinding = 1;
+    writeDescriptorSets[1].descriptorCount = 1;
+    writeDescriptorSets[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writeDescriptorSets[1].pBufferInfo = &bufferInfos[1];
+    writeDescriptorSets[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSets[2].dstSet = app->descriptorSet;
+    writeDescriptorSets[2].dstBinding = 2;
+    writeDescriptorSets[2].descriptorCount = 1;
+    writeDescriptorSets[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writeDescriptorSets[2].pBufferInfo = &bufferInfos[2];
+    writeDescriptorSets[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSets[3].dstSet = app->descriptorSet;
+    writeDescriptorSets[3].dstBinding = 3;
+    writeDescriptorSets[3].descriptorCount = 1;
+    writeDescriptorSets[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writeDescriptorSets[3].pBufferInfo = &bufferInfos[3];
+    writeDescriptorSets[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSets[4].dstSet = app->descriptorSet;
+    writeDescriptorSets[4].dstBinding = 4;
+    writeDescriptorSets[4].descriptorCount = 1;
+    writeDescriptorSets[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writeDescriptorSets[4].pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(app->device, 5, writeDescriptorSets, 0, NULL);
 }
 
 static void create_render_pass(AppState *app) {
@@ -638,7 +1135,6 @@ static void create_render_pass(AppState *app) {
     createInfo.pSubpasses = &subpass;
     createInfo.dependencyCount = 1;
     createInfo.pDependencies = &dependency;
-
     check_vk(vkCreateRenderPass(app->device, &createInfo, NULL, &app->renderPass), "Failed to create render pass");
 }
 
@@ -665,8 +1161,7 @@ static void create_pipelines(AppState *app) {
 
     memset(&computePushConstantRange, 0, sizeof(computePushConstantRange));
     computePushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    computePushConstantRange.offset = 0;
-    computePushConstantRange.size = sizeof(SceneData);
+    computePushConstantRange.size = sizeof(ComputePushConstants);
 
     memset(&pipelineLayoutCreateInfo, 0, sizeof(pipelineLayoutCreateInfo));
     pipelineLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -690,8 +1185,7 @@ static void create_pipelines(AppState *app) {
 
     memset(&renderPushConstantRange, 0, sizeof(renderPushConstantRange));
     renderPushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    renderPushConstantRange.offset = 0;
-    renderPushConstantRange.size = sizeof(RenderData);
+    renderPushConstantRange.size = sizeof(RenderPushConstants);
 
     memset(&pipelineLayoutCreateInfo, 0, sizeof(pipelineLayoutCreateInfo));
     pipelineLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -716,7 +1210,7 @@ static void create_pipelines(AppState *app) {
 
     memset(&inputAssembly, 0, sizeof(inputAssembly));
     inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
     memset(&viewport, 0, sizeof(viewport));
     viewport.width = (float)app->swapchainExtent.width;
@@ -787,20 +1281,12 @@ static void create_framebuffers(AppState *app) {
         createInfo.width = app->swapchainExtent.width;
         createInfo.height = app->swapchainExtent.height;
         createInfo.layers = 1;
-
         check_vk(vkCreateFramebuffer(app->device, &createInfo, NULL, &app->swapchainFramebuffers[index]), "Failed to create framebuffer");
     }
 }
 
-static void create_command_resources(AppState *app) {
-    VkCommandPoolCreateInfo poolCreateInfo;
+static void allocate_command_buffers(AppState *app) {
     VkCommandBufferAllocateInfo allocateInfo;
-
-    memset(&poolCreateInfo, 0, sizeof(poolCreateInfo));
-    poolCreateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    poolCreateInfo.queueFamilyIndex = app->queueFamilyIndex;
-    poolCreateInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    check_vk(vkCreateCommandPool(app->device, &poolCreateInfo, NULL, &app->commandPool), "Failed to create command pool");
 
     memset(&allocateInfo, 0, sizeof(allocateInfo));
     allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -833,55 +1319,71 @@ static void create_sync_objects(AppState *app) {
     }
 }
 
-static void record_command_buffer(AppState *app, uint32_t imageIndex, float deltaTime) {
+static void record_command_buffer(AppState *app, uint32_t imageIndex, float deltaTime, float inputAxis, uint32_t firePressed) {
     VkCommandBuffer commandBuffer = app->commandBuffers[imageIndex];
     VkCommandBufferBeginInfo beginInfo;
-    SceneData sceneData;
-    VkBufferMemoryBarrier bufferBarrier;
+    VkMemoryBarrier memoryBarrier;
+    VkMemoryBarrier hostReadBarrier;
     VkClearValue clearValue;
     VkRenderPassBeginInfo renderPassInfo;
-    RenderData renderData;
+    ComputePushConstants computePushConstants;
+    RenderPushConstants renderPushConstants;
 
     memset(&beginInfo, 0, sizeof(beginInfo));
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     check_vk(vkBeginCommandBuffer(commandBuffer, &beginInfo), "Failed to begin command buffer");
 
-    sceneData.deltaTime = deltaTime;
-    sceneData.screenWidth = 1.8f;
-    sceneData.invaderCount = INVADER_COUNT;
+    memset(&computePushConstants, 0, sizeof(computePushConstants));
+    computePushConstants.deltaTime = deltaTime;
+    computePushConstants.inputAxis = inputAxis;
+    computePushConstants.screenWidth = WORLD_WIDTH;
+    computePushConstants.screenHeight = WORLD_HEIGHT;
+    computePushConstants.playerSpeed = 0.85f;
+    computePushConstants.bulletSpeed = 1.35f;
+    computePushConstants.invaderCount = INVADER_COUNT;
+    computePushConstants.bulletCount = BULLET_COUNT;
+    computePushConstants.firePressed = firePressed;
+
+    memset(&memoryBarrier, 0, sizeof(memoryBarrier));
+    memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, app->computePipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, app->computePipelineLayout, 0, 1, &app->descriptorSet, 0, NULL);
-    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sceneData), &sceneData);
+
+    computePushConstants.phase = PHASE_PLAYER;
+    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+    vkCmdDispatch(commandBuffer, 1, 1, 1);
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+
+    computePushConstants.phase = PHASE_BULLETS;
+    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+    vkCmdDispatch(commandBuffer, (BULLET_COUNT + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1, 1);
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+
+    computePushConstants.phase = PHASE_COLLISIONS;
+    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+    vkCmdDispatch(commandBuffer, 1, 1, 1);
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+
+    computePushConstants.phase = PHASE_INVADERS;
+    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
     vkCmdDispatch(commandBuffer, (INVADER_COUNT + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1, 1);
 
-    memset(&bufferBarrier, 0, sizeof(bufferBarrier));
-    bufferBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    bufferBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    bufferBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    bufferBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bufferBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bufferBarrier.buffer = app->invaderBuffer;
-    bufferBarrier.offset = 0;
-    bufferBarrier.size = VK_WHOLE_SIZE;
+    memset(&hostReadBarrier, 0, sizeof(hostReadBarrier));
+    hostReadBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    hostReadBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    hostReadBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostReadBarrier, 0, NULL, 0, NULL);
 
-    vkCmdPipelineBarrier(
-        commandBuffer,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-        0,
-        0,
-        NULL,
-        1,
-        &bufferBarrier,
-        0,
-        NULL
-    );
+    memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
 
     memset(&clearValue, 0, sizeof(clearValue));
-    clearValue.color.float32[0] = 0.04f;
-    clearValue.color.float32[1] = 0.05f;
-    clearValue.color.float32[2] = 0.09f;
+    clearValue.color.float32[0] = 0.02f;
+    clearValue.color.float32[1] = 0.03f;
+    clearValue.color.float32[2] = 0.08f;
     clearValue.color.float32[3] = 1.0f;
 
     memset(&renderPassInfo, 0, sizeof(renderPassInfo));
@@ -896,19 +1398,30 @@ static void record_command_buffer(AppState *app, uint32_t imageIndex, float delt
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, app->graphicsPipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, app->graphicsPipelineLayout, 0, 1, &app->descriptorSet, 0, NULL);
 
-    renderData.screenWidth = 1.8f;
-    renderData.screenHeight = 1.0f;
-    renderData.pointSize = 12.0f;
-    renderData.invaderCount = INVADER_COUNT;
+    memset(&renderPushConstants, 0, sizeof(renderPushConstants));
+    renderPushConstants.screenWidth = WORLD_WIDTH;
+    renderPushConstants.screenHeight = WORLD_HEIGHT;
 
-    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderData), &renderData);
-    vkCmdDraw(commandBuffer, INVADER_COUNT, 1, 0, 0);
+    renderPushConstants.entityKind = ENTITY_INVADER;
+    renderPushConstants.entityCount = INVADER_COUNT;
+    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+    vkCmdDraw(commandBuffer, 6, INVADER_COUNT, 0, 0);
+
+    renderPushConstants.entityKind = ENTITY_BULLET;
+    renderPushConstants.entityCount = BULLET_COUNT;
+    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+    vkCmdDraw(commandBuffer, 6, BULLET_COUNT, 0, 0);
+
+    renderPushConstants.entityKind = ENTITY_PLAYER;
+    renderPushConstants.entityCount = 1u;
+    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+    vkCmdDraw(commandBuffer, 6, 1, 0, 0);
+
     vkCmdEndRenderPass(commandBuffer);
-
     check_vk(vkEndCommandBuffer(commandBuffer), "Failed to end command buffer");
 }
 
-static void draw_frame(AppState *app, float deltaTime) {
+static void draw_frame(AppState *app, float deltaTime, float inputAxis, uint32_t firePressed) {
     VkResult result;
     uint32_t imageIndex = 0;
     VkPipelineStageFlags waitStages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
@@ -917,14 +1430,7 @@ static void draw_frame(AppState *app, float deltaTime) {
 
     check_vk(vkWaitForFences(app->device, 1, &app->inFlightFences[app->currentFrame], VK_TRUE, UINT64_MAX), "Failed to wait for frame fence");
 
-    result = vkAcquireNextImageKHR(
-        app->device,
-        app->swapchain,
-        UINT64_MAX,
-        app->imageAvailableSemaphores[app->currentFrame],
-        VK_NULL_HANDLE,
-        &imageIndex
-    );
+    result = vkAcquireNextImageKHR(app->device, app->swapchain, UINT64_MAX, app->imageAvailableSemaphores[app->currentFrame], VK_NULL_HANDLE, &imageIndex);
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         fail("Failed to acquire swapchain image", result);
     }
@@ -936,7 +1442,7 @@ static void draw_frame(AppState *app, float deltaTime) {
 
     check_vk(vkResetFences(app->device, 1, &app->inFlightFences[app->currentFrame]), "Failed to reset frame fence");
     check_vk(vkResetCommandBuffer(app->commandBuffers[imageIndex], 0), "Failed to reset command buffer");
-    record_command_buffer(app, imageIndex, deltaTime);
+    record_command_buffer(app, imageIndex, deltaTime, inputAxis, firePressed);
 
     memset(&submitInfo, 0, sizeof(submitInfo));
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -947,7 +1453,6 @@ static void draw_frame(AppState *app, float deltaTime) {
     submitInfo.pCommandBuffers = &app->commandBuffers[imageIndex];
     submitInfo.signalSemaphoreCount = 1;
     submitInfo.pSignalSemaphores = &app->renderFinishedSemaphores[app->currentFrame];
-
     check_vk(vkQueueSubmit(app->queue, 1, &submitInfo, app->inFlightFences[app->currentFrame]), "Failed to submit frame");
 
     memset(&presentInfo, 0, sizeof(presentInfo));
@@ -966,19 +1471,62 @@ static void draw_frame(AppState *app, float deltaTime) {
     app->currentFrame = (app->currentFrame + 1u) % MAX_FRAMES_IN_FLIGHT;
 }
 
+static void update_window_title(AppState *app) {
+    char title[128];
+
+    if (app->mappedGameState == NULL) {
+        return;
+    }
+
+    if (app->mappedGameState->gameOver != 0u) {
+        snprintf(title, sizeof(title), "Space Invaders Vulkan - GAME OVER - Score %u", app->mappedGameState->score);
+    } else {
+        snprintf(title, sizeof(title), "Space Invaders Vulkan - Score %u - Lives %u", app->mappedGameState->score, app->mappedGameState->lives);
+    }
+
+    glfwSetWindowTitle(app->window, title);
+}
+
 static void run_main_loop(AppState *app) {
     double previousTime = glfwGetTime();
     uint32_t renderedFrames = 0;
+    bool announcedGameOver = false;
 
     while (glfwWindowShouldClose(app->window) == GLFW_FALSE) {
         double currentTime;
         float deltaTime;
+        float inputAxis = 0.0f;
+        uint32_t firePressed = 0u;
+
+        update_window_title(app);
 
         if (app->maxFrames > 0u && renderedFrames >= app->maxFrames) {
             break;
         }
 
         glfwPollEvents();
+        if (glfwGetKey(app->window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(app->window, GLFW_KEY_LEFT) == GLFW_PRESS) {
+            inputAxis -= 1.0f;
+        }
+        if (glfwGetKey(app->window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(app->window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
+            inputAxis += 1.0f;
+        }
+        if (glfwGetKey(app->window, GLFW_KEY_SPACE) == GLFW_PRESS) {
+            firePressed = 1u;
+        }
+
+        if (app->mappedGameState != NULL && app->mappedGameState->gameOver != 0u) {
+            inputAxis = 0.0f;
+            firePressed = 0u;
+            if (!announcedGameOver) {
+                printf("Game over. Final score: %u\n", app->mappedGameState->score);
+                announcedGameOver = true;
+            }
+            if (app->maxFrames == 0u && app->mappedGameState->gameOverTimer > 2.0f) {
+                glfwSetWindowShouldClose(app->window, GLFW_TRUE);
+            }
+        }
+
         currentTime = glfwGetTime();
         deltaTime = (float)(currentTime - previousTime);
         previousTime = currentTime;
@@ -986,12 +1534,14 @@ static void run_main_loop(AppState *app) {
             deltaTime = 0.016f;
         }
 
-        draw_frame(app, deltaTime);
+        draw_frame(app, deltaTime, inputAxis, firePressed);
         renderedFrames += 1u;
     }
 
     check_vk(vkDeviceWaitIdle(app->device), "Failed to wait for device idle at shutdown");
-    if (app->maxFrames > 0u) {
+    if (app->maxFrames > 0u && app->mappedGameState != NULL) {
+        printf("Rendered %u frames. Score: %u. Lives: %u.\n", renderedFrames, app->mappedGameState->score, app->mappedGameState->lives);
+    } else if (app->maxFrames > 0u) {
         printf("Rendered %u frames.\n", renderedFrames);
     }
 }
@@ -1015,9 +1565,6 @@ static void cleanup(AppState *app) {
         }
     }
 
-    if (app->commandPool != VK_NULL_HANDLE) {
-        vkDestroyCommandPool(app->device, app->commandPool, NULL);
-    }
     if (app->graphicsPipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(app->device, app->graphicsPipeline, NULL);
     }
@@ -1039,6 +1586,42 @@ static void cleanup(AppState *app) {
     if (app->descriptorSetLayout != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(app->device, app->descriptorSetLayout, NULL);
     }
+
+    if (app->spriteAtlasSampler != VK_NULL_HANDLE) {
+        vkDestroySampler(app->device, app->spriteAtlasSampler, NULL);
+    }
+    if (app->spriteAtlasImageView != VK_NULL_HANDLE) {
+        vkDestroyImageView(app->device, app->spriteAtlasImageView, NULL);
+    }
+    if (app->spriteAtlasImage != VK_NULL_HANDLE) {
+        vkDestroyImage(app->device, app->spriteAtlasImage, NULL);
+    }
+    if (app->spriteAtlasMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(app->device, app->spriteAtlasMemory, NULL);
+    }
+
+    if (app->playerBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(app->device, app->playerBuffer, NULL);
+    }
+    if (app->playerMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(app->device, app->playerMemory, NULL);
+    }
+    if (app->mappedGameState != NULL) {
+        vkUnmapMemory(app->device, app->gameStateMemory);
+        app->mappedGameState = NULL;
+    }
+    if (app->gameStateBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(app->device, app->gameStateBuffer, NULL);
+    }
+    if (app->gameStateMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(app->device, app->gameStateMemory, NULL);
+    }
+    if (app->bulletBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(app->device, app->bulletBuffer, NULL);
+    }
+    if (app->bulletMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(app->device, app->bulletMemory, NULL);
+    }
     if (app->invaderBuffer != VK_NULL_HANDLE) {
         vkDestroyBuffer(app->device, app->invaderBuffer, NULL);
     }
@@ -1055,6 +1638,9 @@ static void cleanup(AppState *app) {
         }
     }
 
+    if (app->commandPool != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(app->device, app->commandPool, NULL);
+    }
     if (app->swapchain != VK_NULL_HANDLE) {
         vkDestroySwapchainKHR(app->device, app->swapchain, NULL);
     }
@@ -1102,13 +1688,15 @@ int main(int argc, char **argv) {
     create_surface(&app);
     pick_physical_device(&app);
     create_device(&app);
+    create_command_pool(&app);
     create_swapchain(&app);
-    create_invader_buffer(&app);
+    create_game_buffers(&app);
+    create_sprite_atlas(&app);
     create_descriptor_resources(&app);
     create_render_pass(&app);
     create_pipelines(&app);
     create_framebuffers(&app);
-    create_command_resources(&app);
+    allocate_command_buffers(&app);
     create_sync_objects(&app);
     run_main_loop(&app);
     cleanup(&app);
