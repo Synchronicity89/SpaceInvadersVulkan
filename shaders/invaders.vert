@@ -34,6 +34,8 @@ layout(push_constant) uniform RenderData {
     float screenHeight;
     uint entityKind;
     uint entityCount;
+    uint overlayMode;
+    uint reserved;
 } renderData;
 
 layout(location = 0) out vec2 fragmentUv;
@@ -42,6 +44,7 @@ layout(location = 1) out float damageFlash;
 const uint ENTITY_INVADER = 0u;
 const uint ENTITY_BULLET = 1u;
 const uint ENTITY_PLAYER = 2u;
+const uint ENTITY_OVERLAY = 3u;
 
 Entity readEntity(uint entityIndex) {
     if (renderData.entityKind == ENTITY_INVADER) {
@@ -78,6 +81,13 @@ void main() {
     vec2 worldPosition;
     vec2 atlasMin;
     vec2 atlasMax;
+
+    if (renderData.entityKind == ENTITY_OVERLAY) {
+        gl_Position = vec4(quadPositions[vertexIndex] * 2.0, 0.0, 1.0);
+        fragmentUv = quadPositions[vertexIndex] + vec2(0.5);
+        damageFlash = 0.0;
+        return;
+    }
 
     if (entityIndex >= renderData.entityCount) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);

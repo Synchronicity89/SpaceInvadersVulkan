@@ -49,7 +49,8 @@
 enum EntityKind {
     ENTITY_INVADER = 0u,
     ENTITY_BULLET = 1u,
-    ENTITY_PLAYER = 2u
+    ENTITY_PLAYER = 2u,
+    ENTITY_OVERLAY = 3u
 };
 
 enum ComputePhase {
@@ -57,6 +58,18 @@ enum ComputePhase {
     PHASE_BULLETS = 1u,
     PHASE_COLLISIONS = 2u,
     PHASE_INVADERS = 3u
+};
+
+enum AppScreenMode {
+    APP_SCREEN_TITLE = 0u,
+    APP_SCREEN_PLAYING = 1u,
+    APP_SCREEN_GAME_OVER = 2u
+};
+
+enum OverlayMode {
+    OVERLAY_NONE = 0u,
+    OVERLAY_TITLE = 1u,
+    OVERLAY_GAME_OVER = 2u
 };
 
 typedef struct Entity {
@@ -105,6 +118,8 @@ typedef struct RenderPushConstants {
     float screenHeight;
     uint32_t entityKind;
     uint32_t entityCount;
+    uint32_t overlayMode;
+    uint32_t reserved;
 } RenderPushConstants;
 
 typedef struct AppState {
@@ -159,6 +174,7 @@ typedef struct AppState {
     VkFence inFlightFences[MAX_FRAMES_IN_FLIGHT];
     VkFence imagesInFlight[MAX_SWAPCHAIN_IMAGES];
     uint32_t currentFrame;
+    uint32_t screenMode;
 } AppState;
 
 static void fail(const char *message, VkResult result) {
@@ -531,6 +547,30 @@ static void create_device_local_buffer_from_data(AppState *app, const void *data
     );
 
     copy_buffer(app, stagingBuffer, *bufferOut, size);
+
+    vkDestroyBuffer(app->device, stagingBuffer, NULL);
+    vkFreeMemory(app->device, stagingMemory, NULL);
+}
+
+static void upload_device_local_buffer_data(AppState *app, VkBuffer destinationBuffer, const void *data, VkDeviceSize size) {
+    VkBuffer stagingBuffer;
+    VkDeviceMemory stagingMemory;
+    void *mappedData = NULL;
+
+    create_buffer(
+        app,
+        size,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        &stagingBuffer,
+        &stagingMemory
+    );
+
+    check_vk(vkMapMemory(app->device, stagingMemory, 0, size, 0, &mappedData), "Failed to map staging buffer");
+    memcpy(mappedData, data, (size_t)size);
+    vkUnmapMemory(app->device, stagingMemory);
+
+    copy_buffer(app, stagingBuffer, destinationBuffer, size);
 
     vkDestroyBuffer(app->device, stagingBuffer, NULL);
     vkFreeMemory(app->device, stagingMemory, NULL);
@@ -1000,6 +1040,33 @@ static void create_game_buffers(AppState *app) {
     create_host_visible_buffer_from_data(app, &gameState, sizeof(gameState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &app->gameStateBuffer, &app->gameStateMemory, (void **)&app->mappedGameState);
 }
 
+static void reset_gameplay(AppState *app) {
+    Entity invaders[INVADER_COUNT];
+    Entity bullets[BULLET_COUNT];
+    PlayerState playerState;
+    GameState gameState;
+
+    initialize_game_state(invaders, bullets, &playerState, &gameState);
+
+    check_vk(vkDeviceWaitIdle(app->device), "Failed to idle device before resetting gameplay");
+    upload_device_local_buffer_data(app, app->invaderBuffer, invaders, sizeof(invaders));
+    upload_device_local_buffer_data(app, app->bulletBuffer, bullets, sizeof(bullets));
+    upload_device_local_buffer_data(app, app->playerBuffer, &playerState, sizeof(playerState));
+    memcpy(app->mappedGameState, &gameState, sizeof(gameState));
+}
+
+static uint32_t current_overlay_mode(const AppState *app) {
+    if (app->screenMode == APP_SCREEN_TITLE) {
+        return OVERLAY_TITLE;
+    }
+
+    if (app->screenMode == APP_SCREEN_GAME_OVER) {
+        return OVERLAY_GAME_OVER;
+    }
+
+    return OVERLAY_NONE;
+}
+
 static void create_descriptor_resources(AppState *app) {
     VkDescriptorSetLayoutBinding bindings[5];
     VkDescriptorSetLayoutCreateInfo layoutCreateInfo;
@@ -1197,7 +1264,7 @@ static void create_pipelines(AppState *app) {
     check_vk(vkCreateComputePipelines(app->device, VK_NULL_HANDLE, 1, &computePipelineCreateInfo, NULL, &app->computePipeline), "Failed to create compute pipeline");
 
     memset(&renderPushConstantRange, 0, sizeof(renderPushConstantRange));
-    renderPushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    renderPushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     renderPushConstantRange.size = sizeof(RenderPushConstants);
 
     memset(&pipelineLayoutCreateInfo, 0, sizeof(pipelineLayoutCreateInfo));
@@ -1253,6 +1320,13 @@ static void create_pipelines(AppState *app) {
 
     memset(&colorBlendAttachment, 0, sizeof(colorBlendAttachment));
     colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    colorBlendAttachment.blendEnable = VK_TRUE;
+    colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+    colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 
     memset(&colorBlending, 0, sizeof(colorBlending));
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -1341,6 +1415,8 @@ static void record_command_buffer(AppState *app, uint32_t imageIndex, float delt
     VkRenderPassBeginInfo renderPassInfo;
     ComputePushConstants computePushConstants;
     RenderPushConstants renderPushConstants;
+    uint32_t overlayMode = current_overlay_mode(app);
+    bool simulateGameplay = app->screenMode == APP_SCREEN_PLAYING;
 
     memset(&beginInfo, 0, sizeof(beginInfo));
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -1362,36 +1438,38 @@ static void record_command_buffer(AppState *app, uint32_t imageIndex, float delt
     memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, app->computePipeline);
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, app->computePipelineLayout, 0, 1, &app->descriptorSet, 0, NULL);
+    if (simulateGameplay) {
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, app->computePipeline);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, app->computePipelineLayout, 0, 1, &app->descriptorSet, 0, NULL);
 
-    computePushConstants.phase = PHASE_PLAYER;
-    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
-    vkCmdDispatch(commandBuffer, 1, 1, 1);
-    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+        computePushConstants.phase = PHASE_PLAYER;
+        vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+        vkCmdDispatch(commandBuffer, 1, 1, 1);
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
 
-    computePushConstants.phase = PHASE_BULLETS;
-    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
-    vkCmdDispatch(commandBuffer, (BULLET_COUNT + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1, 1);
-    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+        computePushConstants.phase = PHASE_BULLETS;
+        vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+        vkCmdDispatch(commandBuffer, (BULLET_COUNT + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1, 1);
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
 
-    computePushConstants.phase = PHASE_COLLISIONS;
-    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
-    vkCmdDispatch(commandBuffer, 1, 1, 1);
-    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+        computePushConstants.phase = PHASE_COLLISIONS;
+        vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+        vkCmdDispatch(commandBuffer, 1, 1, 1);
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
 
-    computePushConstants.phase = PHASE_INVADERS;
-    vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
-    vkCmdDispatch(commandBuffer, (INVADER_COUNT + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1, 1);
+        computePushConstants.phase = PHASE_INVADERS;
+        vkCmdPushConstants(commandBuffer, app->computePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePushConstants), &computePushConstants);
+        vkCmdDispatch(commandBuffer, (INVADER_COUNT + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1, 1);
 
-    memset(&hostReadBarrier, 0, sizeof(hostReadBarrier));
-    hostReadBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    hostReadBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    hostReadBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostReadBarrier, 0, NULL, 0, NULL);
+        memset(&hostReadBarrier, 0, sizeof(hostReadBarrier));
+        hostReadBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        hostReadBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        hostReadBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostReadBarrier, 0, NULL, 0, NULL);
 
-    memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+        memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &memoryBarrier, 0, NULL, 0, NULL);
+    }
 
     memset(&clearValue, 0, sizeof(clearValue));
     clearValue.color.float32[0] = 0.02f;
@@ -1414,21 +1492,30 @@ static void record_command_buffer(AppState *app, uint32_t imageIndex, float delt
     memset(&renderPushConstants, 0, sizeof(renderPushConstants));
     renderPushConstants.screenWidth = WORLD_WIDTH;
     renderPushConstants.screenHeight = WORLD_HEIGHT;
+    renderPushConstants.overlayMode = OVERLAY_NONE;
 
     renderPushConstants.entityKind = ENTITY_INVADER;
     renderPushConstants.entityCount = INVADER_COUNT;
-    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
     vkCmdDraw(commandBuffer, 6, INVADER_COUNT, 0, 0);
 
     renderPushConstants.entityKind = ENTITY_BULLET;
     renderPushConstants.entityCount = BULLET_COUNT;
-    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
     vkCmdDraw(commandBuffer, 6, BULLET_COUNT, 0, 0);
 
     renderPushConstants.entityKind = ENTITY_PLAYER;
     renderPushConstants.entityCount = 1u;
-    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+    vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
     vkCmdDraw(commandBuffer, 6, 1, 0, 0);
+
+    if (overlayMode != OVERLAY_NONE) {
+        renderPushConstants.entityKind = ENTITY_OVERLAY;
+        renderPushConstants.entityCount = 1u;
+        renderPushConstants.overlayMode = overlayMode;
+        vkCmdPushConstants(commandBuffer, app->graphicsPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(renderPushConstants), &renderPushConstants);
+        vkCmdDraw(commandBuffer, 6, 1, 0, 0);
+    }
 
     vkCmdEndRenderPass(commandBuffer);
     check_vk(vkEndCommandBuffer(commandBuffer), "Failed to end command buffer");
@@ -1491,8 +1578,10 @@ static void update_window_title(AppState *app) {
         return;
     }
 
-    if (app->mappedGameState->gameOver != 0u) {
-        snprintf(title, sizeof(title), "Space Invaders Vulkan - GAME OVER - Score %u", app->mappedGameState->score);
+    if (app->screenMode == APP_SCREEN_TITLE) {
+        snprintf(title, sizeof(title), "Space Invaders Vulkan - Title Screen - Press Space or Enter to Start");
+    } else if (app->screenMode == APP_SCREEN_GAME_OVER) {
+        snprintf(title, sizeof(title), "Space Invaders Vulkan - GAME OVER - Score %u - Press R to Restart", app->mappedGameState->score);
     } else {
         snprintf(
             title,
@@ -1512,12 +1601,16 @@ static void run_main_loop(AppState *app) {
     double previousTime = glfwGetTime();
     uint32_t renderedFrames = 0;
     bool announcedGameOver = false;
+    bool startPressedLastFrame = false;
+    bool restartPressedLastFrame = false;
 
     while (glfwWindowShouldClose(app->window) == GLFW_FALSE) {
         double currentTime;
         float deltaTime;
         float inputAxis = 0.0f;
         uint32_t firePressed = 0u;
+        bool startPressed;
+        bool restartPressed;
 
         update_window_title(app);
 
@@ -1526,25 +1619,47 @@ static void run_main_loop(AppState *app) {
         }
 
         glfwPollEvents();
-        if (glfwGetKey(app->window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(app->window, GLFW_KEY_LEFT) == GLFW_PRESS) {
+        if (glfwGetKey(app->window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+            glfwSetWindowShouldClose(app->window, GLFW_TRUE);
+        }
+
+        startPressed =
+            glfwGetKey(app->window, GLFW_KEY_SPACE) == GLFW_PRESS ||
+            glfwGetKey(app->window, GLFW_KEY_ENTER) == GLFW_PRESS;
+        restartPressed = startPressed || glfwGetKey(app->window, GLFW_KEY_R) == GLFW_PRESS;
+
+        if (app->screenMode == APP_SCREEN_TITLE) {
+            if (startPressed && !startPressedLastFrame) {
+                app->screenMode = APP_SCREEN_PLAYING;
+                announcedGameOver = false;
+                previousTime = glfwGetTime();
+            }
+        } else if (app->screenMode == APP_SCREEN_GAME_OVER) {
+            if (restartPressed && !restartPressedLastFrame) {
+                reset_gameplay(app);
+                app->screenMode = APP_SCREEN_PLAYING;
+                announcedGameOver = false;
+                previousTime = glfwGetTime();
+            }
+        }
+
+        if (app->screenMode == APP_SCREEN_PLAYING && (glfwGetKey(app->window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(app->window, GLFW_KEY_LEFT) == GLFW_PRESS)) {
             inputAxis -= 1.0f;
         }
-        if (glfwGetKey(app->window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(app->window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
+        if (app->screenMode == APP_SCREEN_PLAYING && (glfwGetKey(app->window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(app->window, GLFW_KEY_RIGHT) == GLFW_PRESS)) {
             inputAxis += 1.0f;
         }
-        if (glfwGetKey(app->window, GLFW_KEY_SPACE) == GLFW_PRESS) {
+        if (app->screenMode == APP_SCREEN_PLAYING && glfwGetKey(app->window, GLFW_KEY_SPACE) == GLFW_PRESS) {
             firePressed = 1u;
         }
 
-        if (app->mappedGameState != NULL && app->mappedGameState->gameOver != 0u) {
+        if (app->screenMode == APP_SCREEN_PLAYING && app->mappedGameState != NULL && app->mappedGameState->gameOver != 0u) {
+            app->screenMode = APP_SCREEN_GAME_OVER;
             inputAxis = 0.0f;
             firePressed = 0u;
             if (!announcedGameOver) {
                 printf("Game over. Final score: %u\n", app->mappedGameState->score);
                 announcedGameOver = true;
-            }
-            if (app->maxFrames == 0u && app->mappedGameState->gameOverTimer > 2.0f) {
-                glfwSetWindowShouldClose(app->window, GLFW_TRUE);
             }
         }
 
@@ -1557,6 +1672,8 @@ static void run_main_loop(AppState *app) {
 
         draw_frame(app, deltaTime, inputAxis, firePressed);
         renderedFrames += 1u;
+        startPressedLastFrame = startPressed;
+        restartPressedLastFrame = restartPressed;
     }
 
     check_vk(vkDeviceWaitIdle(app->device), "Failed to wait for device idle at shutdown");
@@ -1703,6 +1820,7 @@ int main(int argc, char **argv) {
 
     memset(&app, 0, sizeof(app));
     parse_args(&app, argc, argv);
+    app.screenMode = app.maxFrames > 0u ? APP_SCREEN_PLAYING : APP_SCREEN_TITLE;
 
     init_window(&app);
     create_instance(&app);
