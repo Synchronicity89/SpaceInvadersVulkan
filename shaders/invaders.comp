@@ -55,6 +55,7 @@ layout(push_constant) uniform ComputeData {
     uint bulletCount;
     uint firePressed;
     uint phase;
+    uvec2 padding;
 } computeData;
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;

@@ -8,7 +8,7 @@ layout(push_constant) uniform RenderData {
     uint entityKind;
     uint entityCount;
     uint overlayMode;
-    uint reserved;
+    uvec3 reserved;
 } renderData;
 
 layout(location = 0) in vec2 fragmentUv;

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 
 #define GLFW_INCLUDE_VULKAN
@@ -72,6 +73,7 @@ enum OverlayMode {
     OVERLAY_GAME_OVER = 2u
 };
 
+/* Shared with std430 shader storage buffers; keep member offsets in sync with GLSL. */
 typedef struct Entity {
     float position[2];
     float velocity[2];
@@ -100,6 +102,7 @@ typedef struct GameState {
     float damageFlashTimer;
 } GameState;
 
+/* Push constants are padded to 16-byte multiples to keep the host/shader layout explicit. */
 typedef struct ComputePushConstants {
     float deltaTime;
     float inputAxis;
@@ -111,6 +114,7 @@ typedef struct ComputePushConstants {
     uint32_t bulletCount;
     uint32_t firePressed;
     uint32_t phase;
+    uint32_t padding[2];
 } ComputePushConstants;
 
 typedef struct RenderPushConstants {
@@ -119,8 +123,17 @@ typedef struct RenderPushConstants {
     uint32_t entityKind;
     uint32_t entityCount;
     uint32_t overlayMode;
-    uint32_t reserved;
+    uint32_t reserved[3];
 } RenderPushConstants;
+
+_Static_assert(sizeof(Entity) == 48u, "Entity layout must remain 48 bytes.");
+_Static_assert(sizeof(PlayerState) == 64u, "PlayerState layout must remain 64 bytes.");
+_Static_assert(sizeof(GameState) == 32u, "GameState layout must remain 32 bytes.");
+_Static_assert(sizeof(ComputePushConstants) == 48u, "ComputePushConstants must be 16-byte aligned in size.");
+_Static_assert(sizeof(RenderPushConstants) == 32u, "RenderPushConstants must be 16-byte aligned in size.");
+_Static_assert(offsetof(Entity, active) == 32u, "Entity.active offset must match shader layout.");
+_Static_assert(offsetof(PlayerState, cooldown) == 48u, "PlayerState.cooldown offset must match shader layout.");
+_Static_assert(offsetof(GameState, enemyShotCooldown) == 20u, "GameState.enemyShotCooldown offset must match shader layout.");
 
 typedef struct AppState {
     GLFWwindow *window;
