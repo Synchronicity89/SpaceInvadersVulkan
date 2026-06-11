@@ -3,6 +3,21 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define MAKE_DIRECTORY(path) _mkdir(path)
+#define OPEN_PIPE _popen
+#define CLOSE_PIPE _pclose
+#else
+#define MAKE_DIRECTORY(path) mkdir(path, 0755)
+#define OPEN_PIPE popen
+#define CLOSE_PIPE pclose
+extern FILE *popen(const char *command, const char *type);
+extern int pclose(FILE *stream);
+#endif
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
@@ -45,6 +60,7 @@
 #define SPRITE_COUNT 3u
 #define SPRITE_ATLAS_WIDTH (SPRITE_WIDTH * SPRITE_COUNT)
 #define SPRITE_ATLAS_HEIGHT SPRITE_HEIGHT
+#define DEFAULT_RECORD_FPS 60u
 
 enum EntityKind {
     ENTITY_INVADER = 0u,
@@ -110,6 +126,11 @@ typedef struct RenderPushConstants {
 typedef struct AppState {
     GLFWwindow *window;
     uint32_t maxFrames;
+    uint32_t recordFps;
+    char captureDir[512];
+    char recordPath[512];
+    uint32_t captureFrameIndex;
+    FILE *recordPipe;
 
     VkInstance instance;
     VkSurfaceKHR surface;
@@ -125,6 +146,10 @@ typedef struct AppState {
     VkImage swapchainImages[MAX_SWAPCHAIN_IMAGES];
     VkImageView swapchainImageViews[MAX_SWAPCHAIN_IMAGES];
     VkFramebuffer swapchainFramebuffers[MAX_SWAPCHAIN_IMAGES];
+    VkBuffer captureBuffers[MAX_SWAPCHAIN_IMAGES];
+    VkDeviceMemory captureMemories[MAX_SWAPCHAIN_IMAGES];
+    void *captureMappedData[MAX_SWAPCHAIN_IMAGES];
+    VkDeviceSize captureBufferSize;
 
     VkCommandPool commandPool;
     VkCommandBuffer commandBuffers[MAX_SWAPCHAIN_IMAGES];
@@ -175,6 +200,124 @@ static void check_vk(VkResult result, const char *message) {
     if (result != VK_SUCCESS) {
         fail(message, result);
     }
+}
+
+static bool capture_enabled(const AppState *app) {
+    return app->captureDir[0] != '\0';
+}
+
+static bool recording_enabled(const AppState *app) {
+    return app->recordPath[0] != '\0';
+}
+
+static bool readback_enabled(const AppState *app) {
+    return capture_enabled(app) || recording_enabled(app);
+}
+
+static void ensure_directory_exists(const char *path) {
+    struct stat pathInfo;
+
+    if (stat(path, &pathInfo) == 0) {
+        if (!S_ISDIR(pathInfo.st_mode)) {
+            fprintf(stderr, "Capture path exists but is not a directory: %s\n", path);
+            exit(EXIT_FAILURE);
+        }
+        return;
+    }
+
+    if (MAKE_DIRECTORY(path) != 0 && errno != EEXIST) {
+        fprintf(stderr, "Failed to create capture directory %s: %s\n", path, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void write_frame_as_ppm(const AppState *app, uint32_t imageIndex, FILE *file) {
+    const uint8_t *pixels = (const uint8_t *)app->captureMappedData[imageIndex];
+    uint32_t x;
+    uint32_t y;
+
+    if (pixels == NULL || file == NULL) {
+        return;
+    }
+
+    fprintf(file, "P6\n%u %u\n255\n", app->swapchainExtent.width, app->swapchainExtent.height);
+    for (y = 0; y < app->swapchainExtent.height; ++y) {
+        const uint8_t *row = pixels + ((size_t)y * (size_t)app->swapchainExtent.width * 4u);
+        for (x = 0; x < app->swapchainExtent.width; ++x) {
+            const uint8_t *pixel = row + ((size_t)x * 4u);
+            uint8_t rgb[3];
+
+            if (app->swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM || app->swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB) {
+                rgb[0] = pixel[2];
+                rgb[1] = pixel[1];
+                rgb[2] = pixel[0];
+            } else {
+                rgb[0] = pixel[0];
+                rgb[1] = pixel[1];
+                rgb[2] = pixel[2];
+            }
+
+            if (fwrite(rgb, sizeof(rgb), 1, file) != 1u) {
+                fprintf(stderr, "Failed to write frame data.\n");
+                exit(EXIT_FAILURE);
+            }
+        }
+    }
+
+    fflush(file);
+}
+
+static void write_capture_frame(const AppState *app, uint32_t imageIndex) {
+    char path[768];
+    FILE *file;
+
+    if (!capture_enabled(app)) {
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s/frame_%06u.ppm", app->captureDir, app->captureFrameIndex);
+    file = fopen(path, "wb");
+    if (file == NULL) {
+        fprintf(stderr, "Failed to open capture frame for writing: %s\n", path);
+        exit(EXIT_FAILURE);
+    }
+
+    write_frame_as_ppm(app, imageIndex, file);
+
+    fclose(file);
+}
+
+static void open_record_pipe(AppState *app) {
+    char command[1024];
+
+    if (!recording_enabled(app)) {
+        return;
+    }
+
+    if (strchr(app->recordPath, '\'') != NULL) {
+        fail_message("The --record path cannot contain a single quote character.");
+    }
+
+    snprintf(
+        command,
+        sizeof(command),
+        "ffmpeg -loglevel error -y -f image2pipe -vcodec ppm -framerate %u -i - -c:v libx264 -pix_fmt yuv420p '%s'",
+        app->recordFps,
+        app->recordPath
+    );
+
+    app->recordPipe = OPEN_PIPE(command, "w");
+    if (app->recordPipe == NULL) {
+        fail_message("Failed to start ffmpeg. Install ffmpeg in the active WSL distro to use --record.");
+    }
+}
+
+static void write_record_frame(const AppState *app, uint32_t imageIndex) {
+    if (!recording_enabled(app) || app->recordPipe == NULL) {
+        return;
+    }
+
+    write_frame_as_ppm(app, imageIndex, app->recordPipe);
 }
 
 static uint8_t *read_binary_file(const char *path, size_t *sizeOut) {
@@ -906,6 +1049,9 @@ static void create_swapchain(AppState *app) {
     createInfo.imageExtent = app->swapchainExtent;
     createInfo.imageArrayLayers = 1;
     createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (readback_enabled(app)) {
+        createInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
     createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     createInfo.preTransform = capabilities.currentTransform;
     createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -1122,7 +1268,7 @@ static void create_render_pass(AppState *app) {
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
     memset(&colorAttachmentRef, 0, sizeof(colorAttachmentRef));
     colorAttachmentRef.attachment = 0;
@@ -1298,6 +1444,33 @@ static void create_framebuffers(AppState *app) {
     }
 }
 
+static void create_capture_resources(AppState *app) {
+    uint32_t index;
+
+    if (!readback_enabled(app)) {
+        return;
+    }
+
+    if (capture_enabled(app)) {
+        ensure_directory_exists(app->captureDir);
+    }
+    open_record_pipe(app);
+
+    app->captureBufferSize = (VkDeviceSize)app->swapchainExtent.width * (VkDeviceSize)app->swapchainExtent.height * 4u;
+    for (index = 0; index < app->swapchainImageCount; ++index) {
+        create_buffer(
+            app,
+            app->captureBufferSize,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            &app->captureBuffers[index],
+            &app->captureMemories[index]
+        );
+        check_vk(vkMapMemory(app->device, app->captureMemories[index], 0, app->captureBufferSize, 0, &app->captureMappedData[index]), "Failed to map capture buffer");
+        memset(app->captureMappedData[index], 0, (size_t)app->captureBufferSize);
+    }
+}
+
 static void allocate_command_buffers(AppState *app) {
     VkCommandBufferAllocateInfo allocateInfo;
 
@@ -1341,6 +1514,10 @@ static void record_command_buffer(AppState *app, uint32_t imageIndex, float delt
     VkRenderPassBeginInfo renderPassInfo;
     ComputePushConstants computePushConstants;
     RenderPushConstants renderPushConstants;
+    VkImageMemoryBarrier presentBarrier;
+    VkImageMemoryBarrier captureBarrier;
+    VkBufferImageCopy captureRegion;
+    VkBufferMemoryBarrier hostCaptureBarrier;
 
     memset(&beginInfo, 0, sizeof(beginInfo));
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -1431,6 +1608,91 @@ static void record_command_buffer(AppState *app, uint32_t imageIndex, float delt
     vkCmdDraw(commandBuffer, 6, 1, 0, 0);
 
     vkCmdEndRenderPass(commandBuffer);
+
+    memset(&presentBarrier, 0, sizeof(presentBarrier));
+    presentBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    presentBarrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    presentBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    presentBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    presentBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    presentBarrier.image = app->swapchainImages[imageIndex];
+    presentBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    presentBarrier.subresourceRange.levelCount = 1;
+    presentBarrier.subresourceRange.layerCount = 1;
+    presentBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    if (readback_enabled(app)) {
+        memset(&captureBarrier, 0, sizeof(captureBarrier));
+        captureBarrier = presentBarrier;
+        captureBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        captureBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(
+            commandBuffer,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0,
+            0,
+            NULL,
+            0,
+            NULL,
+            1,
+            &captureBarrier
+        );
+
+        memset(&captureRegion, 0, sizeof(captureRegion));
+        captureRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        captureRegion.imageSubresource.layerCount = 1;
+        captureRegion.imageExtent.width = app->swapchainExtent.width;
+        captureRegion.imageExtent.height = app->swapchainExtent.height;
+        captureRegion.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(
+            commandBuffer,
+            app->swapchainImages[imageIndex],
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            app->captureBuffers[imageIndex],
+            1,
+            &captureRegion
+        );
+
+        memset(&hostCaptureBarrier, 0, sizeof(hostCaptureBarrier));
+        hostCaptureBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        hostCaptureBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hostCaptureBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hostCaptureBarrier.buffer = app->captureBuffers[imageIndex];
+        hostCaptureBarrier.size = app->captureBufferSize;
+        hostCaptureBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        hostCaptureBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        presentBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        presentBarrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        presentBarrier.dstAccessMask = 0;
+        vkCmdPipelineBarrier(
+            commandBuffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0,
+            0,
+            NULL,
+            1,
+            &hostCaptureBarrier,
+            1,
+            &presentBarrier
+        );
+    } else {
+        presentBarrier.dstAccessMask = 0;
+        vkCmdPipelineBarrier(
+            commandBuffer,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0,
+            0,
+            NULL,
+            0,
+            NULL,
+            1,
+            &presentBarrier
+        );
+    }
+
     check_vk(vkEndCommandBuffer(commandBuffer), "Failed to end command buffer");
 }
 
@@ -1467,6 +1729,13 @@ static void draw_frame(AppState *app, float deltaTime, float inputAxis, uint32_t
     submitInfo.signalSemaphoreCount = 1;
     submitInfo.pSignalSemaphores = &app->renderFinishedSemaphores[app->currentFrame];
     check_vk(vkQueueSubmit(app->queue, 1, &submitInfo, app->inFlightFences[app->currentFrame]), "Failed to submit frame");
+
+    if (readback_enabled(app)) {
+        check_vk(vkWaitForFences(app->device, 1, &app->inFlightFences[app->currentFrame], VK_TRUE, UINT64_MAX), "Failed to wait for capture frame fence");
+        write_capture_frame(app, imageIndex);
+        write_record_frame(app, imageIndex);
+        app->captureFrameIndex += 1u;
+    }
 
     memset(&presentInfo, 0, sizeof(presentInfo));
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -1574,6 +1843,13 @@ static void cleanup(AppState *app) {
         vkDeviceWaitIdle(app->device);
     }
 
+    if (app->recordPipe != NULL) {
+        if (CLOSE_PIPE(app->recordPipe) != 0) {
+            fprintf(stderr, "ffmpeg exited with an error while finalizing the recording.\n");
+        }
+        app->recordPipe = NULL;
+    }
+
     for (index = 0; index < MAX_FRAMES_IN_FLIGHT; ++index) {
         if (app->inFlightFences[index] != VK_NULL_HANDLE) {
             vkDestroyFence(app->device, app->inFlightFences[index], NULL);
@@ -1583,6 +1859,19 @@ static void cleanup(AppState *app) {
         }
         if (app->imageAvailableSemaphores[index] != VK_NULL_HANDLE) {
             vkDestroySemaphore(app->device, app->imageAvailableSemaphores[index], NULL);
+        }
+    }
+
+    for (index = 0; index < app->swapchainImageCount; ++index) {
+        if (app->captureMappedData[index] != NULL) {
+            vkUnmapMemory(app->device, app->captureMemories[index]);
+            app->captureMappedData[index] = NULL;
+        }
+        if (app->captureBuffers[index] != VK_NULL_HANDLE) {
+            vkDestroyBuffer(app->device, app->captureBuffers[index], NULL);
+        }
+        if (app->captureMemories[index] != VK_NULL_HANDLE) {
+            vkFreeMemory(app->device, app->captureMemories[index], NULL);
         }
     }
 
@@ -1693,6 +1982,42 @@ static void parse_args(AppState *app, int argc, char **argv) {
             continue;
         }
 
+        if (strcmp(argv[index], "--capture-dir") == 0) {
+            if (index + 1 >= argc) {
+                fail_message("Expected a directory after --capture-dir.");
+            }
+            snprintf(app->captureDir, sizeof(app->captureDir), "%s", argv[index + 1]);
+            index += 1;
+            continue;
+        }
+
+        if (strcmp(argv[index], "--record") == 0) {
+            if (index + 1 >= argc) {
+                fail_message("Expected an output path after --record.");
+            }
+            snprintf(app->recordPath, sizeof(app->recordPath), "%s", argv[index + 1]);
+            index += 1;
+            continue;
+        }
+
+        if (strcmp(argv[index], "--record-fps") == 0) {
+            char *end = NULL;
+            unsigned long parsedValue;
+
+            if (index + 1 >= argc) {
+                fail_message("Expected a number after --record-fps.");
+            }
+
+            parsedValue = strtoul(argv[index + 1], &end, 10);
+            if (end == argv[index + 1] || *end != '\0' || parsedValue == 0ul || parsedValue > 240ul) {
+                fail_message("--record-fps expects an integer from 1 to 240.");
+            }
+
+            app->recordFps = (uint32_t)parsedValue;
+            index += 1;
+            continue;
+        }
+
         fprintf(stderr, "Unknown argument: %s\n", argv[index]);
         exit(EXIT_FAILURE);
     }
@@ -1702,6 +2027,7 @@ int main(int argc, char **argv) {
     AppState app;
 
     memset(&app, 0, sizeof(app));
+    app.recordFps = DEFAULT_RECORD_FPS;
     parse_args(&app, argc, argv);
 
     init_window(&app);
@@ -1717,6 +2043,7 @@ int main(int argc, char **argv) {
     create_render_pass(&app);
     create_pipelines(&app);
     create_framebuffers(&app);
+    create_capture_resources(&app);
     allocate_command_buffers(&app);
     create_sync_objects(&app);
     run_main_loop(&app);

@@ -22,12 +22,13 @@ Install these in Ubuntu on WSL2:
 2. CMake 3.24 or newer.
 3. Vulkan development packages, including `glslc`.
 4. Ninja.
+5. `ffmpeg` if you want direct MP4 recording.
 
 The required Ubuntu packages are:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake ninja-build pkg-config gdb libvulkan-dev vulkan-tools glslang-tools glslc libglfw3-dev
+sudo apt-get install -y build-essential cmake ninja-build pkg-config gdb libvulkan-dev vulkan-tools glslang-tools glslc libglfw3-dev ffmpeg
 ```
 
 Sanity checks:
@@ -71,12 +72,39 @@ For a short non-interactive smoke test:
 ./build/debug/space_invaders_demo --frames 120
 ```
 
+For offline frame capture to a directory of PPM images:
+
+```bash
+./build/debug/space_invaders_demo --frames 120 --capture-dir capture_frames
+```
+
+For direct MP4 recording through `ffmpeg`:
+
+```bash
+./build/debug/space_invaders_demo --frames 120 --record out.mp4
+```
+
+To override the recording frame rate:
+
+```bash
+./build/debug/space_invaders_demo --frames 120 --record out.mp4 --record-fps 30
+```
+
+You can convert the captured frames into a video with `ffmpeg`:
+
+```bash
+ffmpeg -y -framerate 60 -i capture_frames/frame_%06d.ppm -c:v libx264 -pix_fmt yuv420p out.mp4
+```
+
 Expected output:
 
 - Vulkan instance creation succeeds.
 - A graphics-and-compute capable GPU is selected.
 - A window opens and presents animated textured invaders, bullets, and the player ship from a bottom-up perspective.
 - In `--frames` mode, the app exits automatically after the requested number of frames.
+- In `--capture-dir` mode, the app writes one PPM image per rendered frame into the target directory.
+- In `--record` mode, the app streams rendered frames to `ffmpeg` and writes an MP4 file.
+- `--record-fps` controls the output video frame rate for `--record` mode and defaults to 60.
 
 ## Workspace Layout
 

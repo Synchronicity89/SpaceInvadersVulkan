@@ -1,2 +1,11 @@
 build/
 .vs/
+orientation_test.mp4
+compare.mp4
+capture_test.mp4
+capture_test_30fps.mp4
+test_10s_30fps*.mp4
+test_15s_30fps.mp4
+decoded.ppm
+compare_capture/
+capture_test/
